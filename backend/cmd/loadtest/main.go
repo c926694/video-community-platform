@@ -117,24 +117,39 @@ func execute(ctx context.Context, path, output string) (err error) {
 		err = errors.Join(err, removeBucket(cleanup, objects, cfg.MinIO.Bucket))
 	}()
 
+	cfg.App.WorkerHTTPAddr = "127.0.0.1:0"
+	if *scale == "push" {
+		cfg.Social.FanoutThreshold = 1000001
+	}
+	if *scale != "" {
+		cfg.JWT.AccessTTL = 4 * time.Hour
+	}
 	app, err := bootstrap.New(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	apiCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- app.RunAPI(apiCtx) }()
+	workerDone := make(chan error, 1)
+	if *scale == "rank" {
+		// 热榜测试直接调用消费逻辑，停用定时刷新。
+		workerDone <- nil
+	} else {
+		go func() { workerDone <- app.RunWorker(apiCtx); cancel() }()
+	}
+	go func() { done <- app.RunAPI(apiCtx); cancel() }()
 	defer func() {
 		cancel()
-		err = errors.Join(err, <-done, app.Close())
+		err = errors.Join(err, <-done, <-workerDone, app.Close())
 	}()
 	httpClient := &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{
-		MaxIdleConns: 100, MaxIdleConnsPerHost: 100, IdleConnTimeout: 90 * time.Second,
+		MaxIdleConns: 2048, MaxIdleConnsPerHost: 2048, IdleConnTimeout: 90 * time.Second,
 	}}
 	defer httpClient.CloseIdleConnections()
 	s := &suite{db: db, redis: cache, objects: objects, bucket: cfg.MinIO.Bucket,
 		api:    httpAPI{base: "http://" + cfg.App.HTTPAddr, client: httpClient},
 		report: json.NewEncoder(writer), tokens: jwt.New(cfg.JWT)}
+	ctx = apiCtx
 	if err := waitFor(ctx, 15*time.Second, "API 就绪", func() (bool, error) {
 		err := s.api.call(ctx, http.MethodGet, "/healthz", "", "", nil, nil)
 		return err == nil, nil
@@ -151,6 +166,10 @@ func execute(ctx context.Context, path, output string) (err error) {
 		"elapsed_unit": "s", "latency_unit": "ms", "quantile": "nearest_rank",
 	}); err != nil {
 		return err
+	}
+	if *scale != "" {
+		runErr := s.scaleRun(apiCtx, app)
+		return errors.Join(runErr, s.report.Encode(map[string]any{"event": "result", "passed": runErr == nil}))
 	}
 	for _, run := range []func(context.Context) error{
 		s.followScenarios, s.dynamicScenarios, s.notificationScenarios,
