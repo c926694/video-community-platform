@@ -11,6 +11,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"simple_bilibili/backend/internal/modules/like"
 	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/pagination"
 )
@@ -168,6 +169,17 @@ func (s *Service) buildItems(ctx context.Context, rows []video, withParts bool) 
 	for _, stat := range stats {
 		statMap[stat.VideoID] = stat
 	}
+	if s.likes != nil && len(ids) > 0 {
+		if liveLikes, err := s.likes.BatchCount(ctx, like.BizVideo, ids); err != nil {
+			s.logger.WarnContext(ctx, "批量读取视频实时点赞数失败，回退统计表值", "error", err)
+		} else {
+			for id, count := range liveLikes {
+				st := statMap[id]
+				st.LikeCount = count
+				statMap[id] = st
+			}
+		}
+	}
 	partMap := make(map[int64][]part)
 	var tags map[int64][]string
 	if withParts {
@@ -225,10 +237,16 @@ func (s *Service) DetailByCode(ctx context.Context, code string, viewer int64) (
 			return videoDetail{}, loaded.Err
 		}
 		if detail := loaded.Val.(*videoDetail); detail != nil {
-			return *detail, nil
+			copyDetail := *detail
+			s.overlayLikeCount(ctx, &copyDetail)
+			return copyDetail, nil
 		}
 	}
 	if viewer != 0 {
+		if err := s.acquireDetailOrigin(ctx); err != nil {
+			return videoDetail{}, err
+		}
+		defer func() { <-s.detailOrigins }()
 		row, err := s.store.byCode(ctx, code, false)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return videoDetail{}, err
@@ -240,19 +258,35 @@ func (s *Service) DetailByCode(ctx context.Context, code string, viewer int64) (
 	return videoDetail{}, errcode.VideoNotFound
 }
 
-func (s *Service) publicDetail(ctx context.Context, code string) (*videoDetail, error) {
-	data, err := s.store.redis.Get(ctx, detailCacheKey(code)).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return nil, err
+// 限制不同编号的并发回源，避免过滤器重建或 Redis 故障时耗尽数据库连接池。
+func (s *Service) acquireDetailOrigin(ctx context.Context) error {
+	select {
+	case s.detailOrigins <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	s.metrics.RecordCacheLookup("video_detail", err == nil)
-	if err == nil {
+}
+
+func (s *Service) publicDetail(ctx context.Context, code string) (*videoDetail, error) {
+	data, cacheErr := s.store.redis.Get(ctx, detailCacheKey(code)).Result()
+	s.metrics.RecordCacheLookup("video_detail", cacheErr == nil)
+	if cacheErr == nil {
 		var detail *videoDetail
 		if err := json.Unmarshal([]byte(data), &detail); err != nil {
 			return nil, fmt.Errorf("读取视频详情缓存: %w", err)
 		}
 		return detail, nil
 	}
+	cacheAvailable := errors.Is(cacheErr, redis.Nil)
+	if cacheAvailable && s.store.definitelyMissing(ctx, code) {
+		// 直接结束，包括登录请求。普通空缓存仍需单独核验作者权限。
+		return nil, errcode.VideoNotFound
+	}
+	if err := s.acquireDetailOrigin(ctx); err != nil {
+		return nil, err
+	}
+	defer func() { <-s.detailOrigins }()
 	row, err := s.store.byCode(ctx, code, false)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -271,8 +305,10 @@ func (s *Service) publicDetail(ctx context.Context, code string) (*videoDetail, 
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.redis.Set(ctx, detailCacheKey(code), payload, ttl).Err(); err != nil {
-		return nil, err
+	if cacheAvailable {
+		if err := s.store.redis.Set(ctx, detailCacheKey(code), payload, ttl).Err(); err != nil {
+			s.logger.WarnContext(ctx, "回填视频详情缓存失败", "error", err)
+		}
 	}
 	return detail, nil
 }

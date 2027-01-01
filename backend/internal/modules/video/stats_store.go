@@ -57,7 +57,11 @@ func (s *Store) updateStat(ctx context.Context, event mq.VideoStatDelta) (bool, 
 		if field.delta == 0 {
 			continue
 		}
-		updates = append(updates, field.column+" = "+field.column+" + ?")
+		if field.column == "like_count" {
+			updates = append(updates, "like_count = GREATEST(like_count + ?, 0)")
+		} else {
+			updates = append(updates, field.column+" = "+field.column+" + ?")
+		}
 		args = append(args, field.delta)
 	}
 	result, err := tx.Executor(ctx, s.db).ExecContext(ctx, "UPDATE video_stat SET "+strings.Join(updates, ", ")+" WHERE video_id = ?", append(args, event.VideoID)...)
@@ -66,4 +70,14 @@ func (s *Store) updateStat(ctx context.Context, event mq.VideoStatDelta) (bool, 
 	}
 	changed, err := result.RowsAffected()
 	return changed == 1, err
+}
+
+// topHotVideoIDs 查询热度排名靠前的视频 ID 列表，供热点点赞计数预热使用。
+func (s *Store) topHotVideoIDs(ctx context.Context, limit int) ([]int64, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var ids []int64
+	err := s.db.SelectContext(ctx, &ids, "SELECT video_id FROM video_stat ORDER BY hot_score DESC, video_id DESC LIMIT ?", limit)
+	return ids, err
 }

@@ -68,7 +68,7 @@ func TestMigrateIntegration(t *testing.T) {
 	}
 	tables := []string{
 		"category", "coin_ledger", "comment", "comment_reaction", "comment_stat_outbox", "danmaku", "danmaku_stat_outbox", "dynamic_inbox", "dynamic_post",
-		"favorite_folder", "favorite_item", "home_banner", "interaction_stat_outbox", "notification", "private_conversation", "private_message", "schema_migrations", "social_outbox", "social_video_publication", "tag", "upload_task",
+		"favorite_folder", "favorite_item", "home_banner", "interaction_stat_outbox", "like_record", "like_stat", "like_stat_event", "notification", "private_conversation", "private_message", "schema_migrations", "social_outbox", "social_video_publication", "tag", "upload_task",
 		"user", "user_checkin", "user_follow", "user_video_behavior", "video", "video_interaction", "video_part", "video_stat",
 		"video_stat_event", "video_tag", "watch_history",
 	}
@@ -90,7 +90,7 @@ func TestMigrateIntegration(t *testing.T) {
 	}
 	previous := fstest.MapFS{}
 	for _, name := range scripts {
-		if name == "0012_decayed_hot_ranking.up.sql" || name == "0013_dynamic_inbox_metadata.up.sql" {
+		if name == "0012_decayed_hot_ranking.up.sql" || name == "0013_dynamic_inbox_metadata.up.sql" || name == "0014_upload_status.up.sql" {
 			continue
 		}
 		content, err := migrations.FS.ReadFile(name)
@@ -114,6 +114,11 @@ func TestMigrateIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 升级前已存在的上传任务应处于空闲状态，可继续合并。
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO upload_task (id,user_id,file_hash,file_name,file_size,object_key) VALUES (1,1,'abc','input.mp4',100,'raw/input.mp4')"); err != nil {
+		t.Fatal(err)
+	}
+
 	// 两次启动共用一个数据库，升级只执行一次。
 	results := make(chan error, 2)
 	for range 2 {
@@ -123,6 +128,10 @@ func TestMigrateIntegration(t *testing.T) {
 		if err := <-results; err != nil {
 			t.Fatal(err)
 		}
+	}
+	var uploadStatus int
+	if err := db.GetContext(t.Context(), &uploadStatus, "SELECT status FROM upload_task WHERE id=1"); err != nil || uploadStatus != 0 {
+		t.Fatalf("升级后旧任务的状态为 %d，错误 %v", uploadStatus, err)
 	}
 	var preserved bool
 	if err := db.GetContext(t.Context(), &preserved, "SELECT EXISTS(SELECT 1 FROM video_stat WHERE video_id = 1 AND play_count = 23 AND like_count = 7 AND hot_score = 0)"); err != nil || !preserved {
@@ -145,8 +154,8 @@ func TestMigrateIntegration(t *testing.T) {
 	if err := db.SelectContext(t.Context(), &comments, "SELECT COLUMN_COMMENT FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"); err != nil {
 		t.Fatal(err)
 	}
-	if len(comments) != 228 {
-		t.Fatalf("迁移生成了 %d 个字段，期望 228 个", len(comments))
+	if len(comments) != 241 {
+		t.Fatalf("迁移生成了 %d 个字段，期望 241 个", len(comments))
 	}
 	for _, comment := range comments {
 		if !strings.ContainsFunc(comment, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
@@ -194,7 +203,7 @@ func TestMigrateIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rollback.Close()
-	for _, name := range []string{"0013_dynamic_inbox_metadata.down.sql", "0012_decayed_hot_ranking.down.sql", "0011_private_messages.down.sql", "0010_video_scheduled_publication.down.sql", "0008_social_outbox.down.sql"} {
+	for _, name := range []string{"0015_unified_like_system.down.sql", "0013_dynamic_inbox_metadata.down.sql", "0012_decayed_hot_ranking.down.sql", "0011_private_messages.down.sql", "0010_video_scheduled_publication.down.sql", "0008_social_outbox.down.sql"} {
 		script, err := os.ReadFile(filepath.Join("..", "..", "..", "migrations", name))
 		if err != nil {
 			t.Fatal(err)
@@ -204,7 +213,7 @@ func TestMigrateIntegration(t *testing.T) {
 		}
 	}
 	for _, query := range []string{
-		"SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('social_outbox', 'social_video_publication', 'private_conversation', 'private_message')",
+		"SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('like_record', 'like_stat', 'like_stat_event', 'social_outbox', 'social_video_publication', 'private_conversation', 'private_message')",
 		"SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'video' AND COLUMN_NAME = 'scheduled_publish_at'",
 		"SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'dynamic_inbox' AND COLUMN_NAME IN ('author_id', 'dynamic_type', 'video_id')",
 		"SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME IN ('idx_notification_receiver_time', 'idx_dynamic_inbox_post')",

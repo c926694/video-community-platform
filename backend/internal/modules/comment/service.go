@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"time"
 
 	"simple_bilibili/backend/internal/infra/outbox"
 	"simple_bilibili/backend/internal/infra/rocketmq"
+	"simple_bilibili/backend/internal/modules/like"
 	"simple_bilibili/backend/internal/modules/user"
 	"simple_bilibili/backend/internal/modules/video"
 	"simple_bilibili/backend/internal/mq"
@@ -18,6 +20,7 @@ import (
 type Service struct {
 	users     *user.Service
 	videos    *video.Service
+	likes     *like.Service
 	store     *Store
 	publisher *rocketmq.Producer
 	outbox    *outbox.Store
@@ -26,8 +29,8 @@ type Service struct {
 	wake      chan struct{}
 }
 
-func NewService(users *user.Service, videos *video.Service, store *Store, publisher *rocketmq.Producer, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
-	return &Service{users: users, videos: videos, store: store, publisher: publisher, ids: ids, logger: logger, wake: make(chan struct{}, 1), outbox: socialOutbox}
+func NewService(users *user.Service, videos *video.Service, likes *like.Service, store *Store, publisher *rocketmq.Producer, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
+	return &Service{users: users, videos: videos, likes: likes, store: store, publisher: publisher, ids: ids, logger: logger, wake: make(chan struct{}, 1), outbox: socialOutbox}
 }
 
 func (s *Service) List(ctx context.Context, bvid string, viewer int64, hot bool, p pagination) (rootList, error) {
@@ -121,6 +124,14 @@ func (s *Service) assemble(ctx context.Context, rows []row, up, viewer int64) (m
 	if err != nil {
 		return nil, err
 	}
+	likeCounts, err := s.likes.BatchCount(ctx, like.BizComment, ids)
+	if err != nil {
+		return nil, err
+	}
+	likedMap, err := s.likes.BatchIsLiked(ctx, like.BizComment, viewer, ids)
+	if err != nil {
+		return nil, err
+	}
 	reactions, err := s.store.reactions(ctx, viewer, ids)
 	if err != nil {
 		return nil, err
@@ -131,9 +142,19 @@ func (s *Service) assemble(ctx context.Context, rows []row, up, viewer int64) (m
 		if !ok {
 			return nil, fmt.Errorf("评论作者 %d 不存在", row.UserID)
 		}
+		myReaction := reactions[row.ID]
+		if likedMap[row.ID] {
+			myReaction = 1
+		} else if myReaction == 1 {
+			myReaction = 0
+		}
+		likeCount := row.LikeCount
+		if live, ok := likeCounts[row.ID]; ok {
+			likeCount = int(live)
+		}
 		item := Item{ID: row.ID, VideoID: row.VideoID, RootID: row.RootID, ParentID: row.ParentID, Content: row.Content,
-			LikeCount: row.LikeCount, ReplyCount: row.ReplyCount, IsPinned: row.IsPinned, IsUPLiked: row.IsUPLiked,
-			MyReaction: reactions[row.ID], CreatedAt: row.CreatedAt,
+			LikeCount: likeCount, ReplyCount: row.ReplyCount, IsPinned: row.IsPinned, IsUPLiked: row.IsUPLiked,
+			MyReaction: myReaction, CreatedAt: row.CreatedAt,
 			Author: author{creator.ID, creator.Nickname, creator.AvatarURL, creator.ID == up}}
 		if row.ReplyToUserID != 0 {
 			recipient, ok := users[row.ReplyToUserID]
@@ -264,57 +285,74 @@ func (s *Service) Delete(ctx context.Context, id, userID int64) (int64, error) {
 	return count, err
 }
 
+// React 处理评论点赞、点踩与取消表态；点赞走统一点赞模块无行锁，低频点踩独立维护互斥关系。
 func (s *Service) React(ctx context.Context, id, userID int64, kind uint8) (reactionResponse, error) {
-	var result reactionResponse
-	err := s.store.inTransaction(ctx, func(ctx context.Context) error {
-		// 先锁目标评论，串行计算赞踩状态与点赞计数。
-		target, err := s.store.active(ctx, id, true)
-		if err != nil {
+	// 1. 校验评论有效且所属视频已发布（不再对评论行加 FOR UPDATE 悲观锁）。
+	target, err := s.store.active(ctx, id, false)
+	if err != nil {
+		return reactionResponse{}, err
+	}
+	published, err := s.videos.CommentVideoByID(ctx, target.VideoID, false)
+	if err != nil {
+		return reactionResponse{}, err
+	}
+	if !published.Published {
+		return reactionResponse{}, errcode.VideoNotFound
+	}
+
+	// 2. 统一通过点赞模块切换点赞状态（点赞为 true，取消或点踩自动置 false）。
+	toggleRes, err := s.likes.Toggle(ctx, like.BizComment, userID, id, kind == 1)
+	if err != nil {
+		return reactionResponse{}, err
+	}
+
+	// 3. 维护低频点踩互斥记录与 UP 主点赞标记。
+	if kind == 2 {
+		if err := s.store.upsertReaction(ctx, s.ids.Next(), userID, id, 2); err != nil {
+			return reactionResponse{}, err
+		}
+	} else {
+		if err := s.store.deleteReaction(ctx, userID, id); err != nil {
+			return reactionResponse{}, err
+		}
+	}
+	isUPLiked := target.IsUPLiked
+	if userID == published.AuthorID {
+		wantUPLiked := kind == 1
+		if wantUPLiked != target.IsUPLiked {
+			if err := s.store.setUPLiked(ctx, id, wantUPLiked); err != nil {
+				return reactionResponse{}, err
+			}
+		}
+		isUPLiked = wantUPLiked
+	}
+	return reactionResponse{
+		MyReaction: kind,
+		LikeCount:  int(toggleRes.LikeCount),
+		IsUPLiked:  isUPLiked,
+	}, nil
+}
+
+// ApplyLikeDeltas 按评论 ID 顺序批量应用点赞聚合净增量至 comment.like_count，供热评排序使用。
+func (s *Service) ApplyLikeDeltas(ctx context.Context, deltas map[int64]int64) error {
+	ids := make([]int64, 0, len(deltas))
+	for id, delta := range deltas {
+		if delta != 0 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		if err := s.store.applyLikeDelta(ctx, id, deltas[id]); err != nil {
 			return err
 		}
-		video, err := s.videos.CommentVideoByID(ctx, target.VideoID, false)
-		if err != nil {
-			return err
-		}
-		if !video.Published {
-			return errcode.VideoNotFound
-		}
-		previous, err := s.store.reaction(ctx, userID, id)
-		if err != nil {
-			return err
-		}
-		result = reactionResponse{MyReaction: kind, LikeCount: target.LikeCount, IsUPLiked: target.IsUPLiked}
-		if previous == kind {
-			return nil
-		}
-		if previous == 1 {
-			result.LikeCount = max(0, result.LikeCount-1)
-		}
-		if kind == 1 {
-			result.LikeCount++
-		}
-		if userID == video.AuthorID {
-			result.IsUPLiked = kind == 1
-		}
-		reactionID := s.ids.Next()
-		if kind == 0 {
-			err = s.store.deleteReaction(ctx, userID, id)
-		} else {
-			err = s.store.upsertReaction(ctx, reactionID, userID, id, kind)
-		}
-		if err != nil {
-			return err
-		}
-		if err := s.store.setLikeState(ctx, id, result.LikeCount, result.IsUPLiked); err != nil {
-			return err
-		}
-		if kind == 1 {
-			// 只有添加点赞的操作产生通知。
-			return s.enqueueNotification(ctx, target, userID, target.UserID, 2, "赞了你的评论")
-		}
-		return nil
-	})
-	return result, err
+	}
+	return nil
+}
+
+// AuthorsByIDs 批量查询一组评论的作者用户 ID，供点赞落库后异步生成评论点赞通知。
+func (s *Service) AuthorsByIDs(ctx context.Context, ids []int64) (map[int64]int64, error) {
+	return s.store.authorsByIDs(ctx, ids)
 }
 
 func (s *Service) enqueueNotification(ctx context.Context, target row, sender, receiver int64, kind uint8, content string) error {

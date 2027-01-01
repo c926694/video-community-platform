@@ -62,9 +62,12 @@ func (s *Service) consumeStatBatch(ctx context.Context, batch []rocketmq.Message
 				return err
 			}
 		}
-		// 重投即使已经写入统计，也重新失效缓存，补齐此前未完成的刷新。
-		if err := s.invalidate(ctx, bvid, event.VideoID); err != nil {
-			return err
+		// 纯点赞增量由统一点赞计数缓存实时叠加，不再删除视频详情主缓存，避免高并发点赞引发缓存抖动。
+		if event.PlayDelta != 0 || event.DanmakuDelta != 0 || event.CoinDelta != 0 ||
+			event.FavoriteDelta != 0 || event.ShareDelta != 0 || event.CommentDelta != 0 {
+			if err := s.invalidate(ctx, bvid, event.VideoID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

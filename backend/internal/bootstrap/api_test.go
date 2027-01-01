@@ -143,3 +143,11 @@ func (a *App) serveAPIAndWorker(ctx context.Context, listener net.Listener) erro
 	group.Go(func() error { return a.serveWorker(runCtx, nil) })
 	return group.Wait()
 }
+
+// registerFixtureVideos 为绕过投稿接口的 SQL 夹具补登记已提交的编号。
+func registerFixtureVideos(t *testing.T, app *App, codes ...string) {
+	t.Helper()
+	if err := app.Modules.Video.RegisterImportedCodes(t.Context(), codes...); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"simple_bilibili/backend/internal/infra/minio"
+	"simple_bilibili/backend/internal/pkg/errcode"
 )
 
 const (
@@ -41,6 +42,7 @@ func (s *Service) RunCleanup(ctx context.Context, checkRefs RawKeyRefChecker) er
 	}
 }
 
+// CleanupOnce 先核对未决任务，再清理过期上传与无引用的对象。
 func (s *Service) CleanupOnce(ctx context.Context, checkRefs RawKeyRefChecker) error {
 	token := rand.Text()
 	acquired, err := s.redis.SetNX(ctx, cleanupLockKey, token, cleanupLockTTL).Result()
@@ -56,16 +58,24 @@ func (s *Service) CleanupOnce(ctx context.Context, checkRefs RawKeyRefChecker) e
 	}()
 
 	cutoff := time.Now().UTC().Add(-s.cleanup.ExpireAge)
-	if err := s.cleanupUploadingTasks(ctx, cutoff); err != nil {
-		return err
+	// 仅查询未决的合并。取消可对同一 uploadID 安全地重发，不可改为合并。
+	for _, state := range []int{statusMerging, statusCanceling, statusUploading} {
+		before := time.Now().UTC()
+		if state == statusUploading {
+			before = cutoff
+		}
+		if err := s.inspectTasks(ctx, state, before); err != nil {
+			return err
+		}
 	}
 	return s.cleanupUnreferencedCompletedTasks(ctx, cutoff, checkRefs)
 }
 
-func (s *Service) cleanupUploadingTasks(ctx context.Context, cutoff time.Time) error {
+// inspectTasks 按任务状态分批核实，不能因合并耗时长就取消分片。
+func (s *Service) inspectTasks(ctx context.Context, state int, cutoff time.Time) error {
 	var afterID int64
 	for {
-		rows, err := s.store.expiredTasksBatch(ctx, statusUploading, cutoff, afterID, s.cleanup.BatchSize)
+		rows, err := s.store.expiredTasksBatch(ctx, state, cutoff, afterID, s.cleanup.BatchSize)
 		if err != nil {
 			return err
 		}
@@ -73,13 +83,20 @@ func (s *Service) cleanupUploadingTasks(ctx context.Context, cutoff time.Time) e
 			return nil
 		}
 		for _, row := range rows {
-			if row.UploadID != nil && *row.UploadID != "" {
-				if err := s.objects.AbortMultipartUpload(ctx, row.ObjectKey, *row.UploadID); err != nil && !errors.Is(err, minio.ErrUploadNotFound) {
-					s.logger.WarnContext(ctx, "中止过期分片会话失败", "task_id", row.ID, "error", err)
+			switch state {
+			case statusUploading:
+				err = s.abortTask(ctx, row, cutoff)
+			case statusMerging, statusCanceling:
+				err = s.reconcile(ctx, &row)
+				if err == nil && row.Status == statusCanceling {
+					err = s.finishAbort(ctx, &row)
 				}
 			}
-			if err := s.store.expireUploadingTask(ctx, row.ID, cutoff); err != nil {
-				return err
+			if err != nil && !errors.Is(err, errcode.InvalidUploadState) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				s.logger.WarnContext(ctx, "核实上传任务失败，保留到下次巡检", "task_id", row.ID, "error", err)
 			}
 		}
 		afterID = rows[len(rows)-1].ID

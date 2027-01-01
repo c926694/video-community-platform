@@ -10,6 +10,8 @@ const (
 	NotificationTopic     = "notification_topic"
 	VideoPublishTopic     = "video_publish_topic"
 	VideoCacheChangeTopic = "video_cache_change_topic"
+	LikeCountSyncTopic    = "like_count_sync_topic"
+	LikeRecordSyncTopic   = "like_record_sync_topic"
 )
 
 const (
@@ -29,4 +31,6 @@ const (
 	NotificationConsumerGroup     = "simple_bilibili_notification_consumer"
 	VideoPublishConsumerGroup     = "simple_bilibili_video_publish_consumer"
 	VideoCacheChangeConsumerGroup = "simple_bilibili_video_cache_change_consumer"
+	LikeCountSyncConsumerGroup    = "simple_bilibili_like_count_sync_consumer"
+	LikeRecordSyncConsumerGroup   = "simple_bilibili_like_record_sync_consumer"
 )

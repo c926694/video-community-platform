@@ -4,6 +4,8 @@ const (
 	statusUploading = 0
 	statusCompleted = 1
 	statusCanceled  = 2
+	statusMerging   = 3 // 合并已发起，尚未确认最终对象
+	statusCanceling = 4 // 取消中，等待分片会话结束
 	chunkSize       = 8 << 20
 	maxVideoSize    = 4 << 30
 	maxVideoParts   = maxVideoSize / chunkSize

@@ -156,9 +156,9 @@ export function CommentSection({
   const [showReplyEmoji, setShowReplyEmoji] = useState(false)
   const [submittingReply, setSubmittingReply] = useState(false)
 
-  // 操作菜单与防重提交
+  // 操作菜单与表态请求序号（用于丢弃过期响应）
   const [openMenuId, setOpenMenuId] = useState<string | null>(null)
-  const [busyReactionId, setBusyReactionId] = useState<string | null>(null)
+  const reactionSeqRef = useRef<Record<string, number>>({})
   const replyTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   const onTotalCountChangeRef = useRef(onTotalCountChange)
 
@@ -396,14 +396,24 @@ export function CommentSection({
       onRequireLogin()
       return
     }
-    if (busyReactionId === target.id) {
-      return
-    }
     const desiredType: 0 | 1 | 2 = target.my_reaction === nextType ? 0 : nextType
-    setBusyReactionId(target.id)
+    const likeDelta = (desiredType === 1 ? 1 : 0) - (target.my_reaction === 1 ? 1 : 0)
+    const nextSeq = (reactionSeqRef.current[target.id] ?? 0) + 1
+    reactionSeqRef.current[target.id] = nextSeq
+
     setNoticeMsg('')
+    // 乐观更新：点击瞬间更新赞踩状态与计数，不等待后端返回。
+    patchCommentInState(target.id, (item) => ({
+      ...item,
+      my_reaction: desiredType,
+      like_count: Math.max(0, item.like_count + likeDelta),
+      is_up_liked: isVideoAuthor ? desiredType === 1 : item.is_up_liked,
+    }))
     try {
       const res = await commentApi.setReaction(target.id, desiredType)
+      if (reactionSeqRef.current[target.id] !== nextSeq) {
+        return
+      }
       patchCommentInState(target.id, (item) => ({
         ...item,
         my_reaction: res.my_reaction,
@@ -411,9 +421,9 @@ export function CommentSection({
         is_up_liked: res.is_up_liked,
       }))
     } catch (err) {
-      setNoticeMsg(err instanceof ApiError ? err.message : '操作失败，请稍后重试')
-    } finally {
-      setBusyReactionId(null)
+      if (err instanceof ApiError && (err.code === 10002 || err.code === 10003)) {
+        onRequireLogin()
+      }
     }
   }
 
@@ -717,7 +727,6 @@ export function CommentSection({
                       type="button"
                       className={`bili-comment-action ${root.my_reaction === 1 ? 'bili-comment-action--active' : ''}`}
                       onClick={() => void handleToggleReaction(root, 1)}
-                      disabled={busyReactionId === root.id}
                       aria-label={root.my_reaction === 1 ? '取消点赞评论' : '点赞评论'}
                     >
                       <ThumbUpIcon active={root.my_reaction === 1} />
@@ -728,7 +737,6 @@ export function CommentSection({
                       type="button"
                       className={`bili-comment-action ${root.my_reaction === 2 ? 'bili-comment-action--active' : ''}`}
                       onClick={() => void handleToggleReaction(root, 2)}
-                      disabled={busyReactionId === root.id}
                       aria-label={root.my_reaction === 2 ? '取消点踩评论' : '点踩评论'}
                     >
                       <ThumbDownIcon active={root.my_reaction === 2} />
@@ -846,7 +854,6 @@ export function CommentSection({
                                     type="button"
                                     className={`bili-comment-action ${reply.my_reaction === 1 ? 'bili-comment-action--active' : ''}`}
                                     onClick={() => void handleToggleReaction(reply, 1)}
-                                    disabled={busyReactionId === reply.id}
                                     aria-label={reply.my_reaction === 1 ? '取消点赞回复' : '点赞回复'}
                                   >
                                     <ThumbUpIcon active={reply.my_reaction === 1} />
@@ -859,7 +866,6 @@ export function CommentSection({
                                     type="button"
                                     className={`bili-comment-action ${reply.my_reaction === 2 ? 'bili-comment-action--active' : ''}`}
                                     onClick={() => void handleToggleReaction(reply, 2)}
-                                    disabled={busyReactionId === reply.id}
                                     aria-label={reply.my_reaction === 2 ? '取消点踩回复' : '点踩回复'}
                                   >
                                     <ThumbDownIcon active={reply.my_reaction === 2} />

@@ -17,7 +17,7 @@ import type { PublicUserProfile } from '../../types/user'
 import type { VideoSortOption, VideoSummary } from '../../types/video'
 import './SpacePage.css'
 
-type SpaceTab = 'videos' | 'dynamics' | 'favorites' | 'following' | 'followers'
+type SpaceTab = 'videos' | 'dynamics' | 'favorites' | 'likes' | 'following' | 'followers'
 
 const SPACE_VIDEO_PAGE_SIZE = 18
 const SPACE_SOCIAL_PAGE_SIZE = 20
@@ -34,7 +34,7 @@ const SPACE_DYNAMIC_TYPES: { value: DynamicTypeFilter; label: string }[] = [
 ]
 
 function parseSpaceTab(raw: string | null): SpaceTab {
-  if (raw === 'dynamics' || raw === 'favorites' || raw === 'following' || raw === 'followers') {
+  if (raw === 'dynamics' || raw === 'favorites' || raw === 'likes' || raw === 'following' || raw === 'followers') {
     return raw
   }
   return 'videos'
@@ -125,6 +125,15 @@ export function SpacePage() {
   const [folderVideos, setFolderVideos] = useState<VideoSummary[]>([])
   const [folderVideosLoading, setFolderVideosLoading] = useState(false)
   const [folderNotice, setFolderNotice] = useState('')
+
+  // 我赞过的视频状态
+  const [likedVideos, setLikedVideos] = useState<VideoSummary[]>([])
+  const [likedTotal, setLikedTotal] = useState(0)
+  const [likedPage, setLikedPage] = useState(1)
+  const [likedHasMore, setLikedHasMore] = useState(false)
+  const [likedLoading, setLikedLoading] = useState(false)
+  const [likedLoadingMore, setLikedLoadingMore] = useState(false)
+  const [likedError, setLikedError] = useState('')
 
   const [newTitle, setNewTitle] = useState('')
   const [newPublic, setNewPublic] = useState(true)
@@ -439,6 +448,64 @@ export function SpacePage() {
     }
   }
 
+  useEffect(() => {
+    if (activeTab !== 'likes' || !isSelf) {
+      return
+    }
+    let cancelled = false
+    setLikedLoading(true)
+    setLikedError('')
+    setLikedPage(1)
+    interactionApi
+      .listLikedVideos({ page: 1, page_size: SPACE_VIDEO_PAGE_SIZE })
+      .then((res) => {
+        if (!cancelled) {
+          setLikedVideos(res.items)
+          setLikedTotal(res.total)
+          setLikedHasMore(res.has_more)
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLikedVideos([])
+          setLikedTotal(0)
+          setLikedHasMore(false)
+          setLikedError(err instanceof ApiError ? err.message : '加载赞过的视频失败')
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLikedLoading(false)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeTab, isSelf])
+
+  const handleLoadMoreLikedVideos = async () => {
+    if (likedLoadingMore || !likedHasMore) {
+      return
+    }
+    const nextPage = likedPage + 1
+    setLikedLoadingMore(true)
+    setLikedError('')
+    try {
+      const res = await interactionApi.listLikedVideos({
+        page: nextPage,
+        page_size: SPACE_VIDEO_PAGE_SIZE,
+      })
+      setLikedVideos((prev) => appendUniqueVideos(prev, res.items))
+      setLikedTotal(res.total)
+      setLikedPage(nextPage)
+      setLikedHasMore(res.has_more)
+    } catch (err) {
+      setLikedError(err instanceof ApiError ? err.message : '加载更多赞过的视频失败')
+    } finally {
+      setLikedLoadingMore(false)
+    }
+  }
+
   const handleCreateFolder = async (event: FormEvent) => {
     event.preventDefault()
     const trimmed = newTitle.trim()
@@ -585,6 +652,15 @@ export function SpacePage() {
                 >
                   收藏
                 </button>
+                {isSelf && (
+                  <button
+                    type="button"
+                    className={`space-tab ${activeTab === 'likes' ? 'space-tab--active' : ''}`}
+                    onClick={() => switchTab('likes')}
+                  >
+                    赞过
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`space-tab ${activeTab === 'following' ? 'space-tab--active' : ''}`}
@@ -830,6 +906,40 @@ export function SpacePage() {
                           <span className="space-load-more__end">已经到底啦</span>
                         )}
                       </div>
+                    </>
+                  )}
+                </div>
+              </section>
+            ) : activeTab === 'likes' && isSelf ? (
+              <section className="space-body">
+                <div className="space-card">
+                  <div className="space-card__header">
+                    <h2 className="space-card__title">我赞过的视频（{likedTotal}）</h2>
+                  </div>
+                  {likedError && <div className="space-empty">{likedError}</div>}
+                  {likedLoading ? (
+                    <div className="space-empty">正在加载赞过的视频...</div>
+                  ) : likedVideos.length === 0 ? (
+                    <div className="space-empty">还没有赞过视频</div>
+                  ) : (
+                    <>
+                      <div className="space-videos-grid">
+                        {likedVideos.map((item) => (
+                          <VideoCard key={item.bv_id} video={item} />
+                        ))}
+                      </div>
+                      {likedHasMore && (
+                        <div className="space-load-more">
+                          <button
+                            type="button"
+                            className="space-load-more__btn"
+                            disabled={likedLoadingMore}
+                            onClick={() => void handleLoadMoreLikedVideos()}
+                          >
+                            {likedLoadingMore ? '正在加载...' : '加载更多'}
+                          </button>
+                        </div>
+                      )}
                     </>
                   )}
                 </div>

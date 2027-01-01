@@ -76,6 +76,17 @@ type folderVideos struct {
 	page
 }
 
+// likedVideosPage 表示当前用户“我赞过的视频”分页响应。
+type likedVideosPage struct {
+	// Items 是按最近点赞时间倒序排列的视频摘要列表。
+	Items []video.Summary `json:"items"`
+	// Total 是用户赞过的视频总数。
+	Total int64 `json:"total"`
+	// HasMore 表示是否还有下一页。
+	HasMore bool `json:"has_more"`
+	page
+}
+
 func stringIDs(ids []int64) []string {
 	result := make([]string, 0, len(ids))
 	for _, id := range ids {

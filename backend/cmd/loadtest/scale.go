@@ -110,21 +110,33 @@ func (s *suite) detailWindow(ctx context.Context, n, iteration int, mode string)
 	begin := time.Now()
 	end = begin.Add(*duration)
 	close(start)
-	expired := 0
+	var perDeletion []int64
+	lastOrigin := reads
 	if mode == "expire" {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for tick := begin; tick.Before(end) && ctx.Err() == nil; tick = <-ticker.C {
+			// 在 DEL 之前采样，避免把删除后立即发生的回源记到上一轮。
+			boundary := sourceReads()
 			deleted, e := s.redis.Del(ctx, key).Result()
 			if e != nil {
 				wg.Wait()
 				return 0, e
 			}
-			expired += int(deleted)
+			if deleted == 1 {
+				if len(perDeletion) > 0 {
+					perDeletion[len(perDeletion)-1] = boundary - lastOrigin
+				}
+				lastOrigin = boundary
+				perDeletion = append(perDeletion, 0)
+			}
 		}
 	}
 	wg.Wait()
 	elapsed := time.Since(begin).Seconds()
+	if len(perDeletion) > 0 {
+		perDeletion[len(perDeletion)-1] = sourceReads() - lastOrigin
+	}
 	used := cpuSeconds() - cpu
 	after, err := s.selects(ctx)
 	if err != nil {
@@ -145,19 +157,20 @@ func (s *suite) detailWindow(ctx context.Context, n, iteration int, mode string)
 	}
 	slices.Sort(times)
 	return failed, s.report.Encode(map[string]any{
-		"event":         "detail",
-		"mode":          mode,
-		"round":         iteration,
-		"concurrency":   n,
-		"seconds":       round(elapsed),
-		"ok":            len(times),
-		"fail":          failed,
-		"first_error":   first,
-		"qps":           round(float64(len(times)) / elapsed),
-		"p99_ms":        percentile(times, .99),
-		"selects":       after - before,
-		"origin":        sourceReads() - reads,
-		"deletions":     expired,
-		"go_busy_cores": used / elapsed,
+		"event":                "detail",
+		"mode":                 mode,
+		"round":                iteration,
+		"concurrency":          n,
+		"seconds":              round(elapsed),
+		"ok":                   len(times),
+		"fail":                 failed,
+		"first_error":          first,
+		"qps":                  round(float64(len(times)) / elapsed),
+		"p99_ms":               percentile(times, .99),
+		"selects":              after - before,
+		"origin":               sourceReads() - reads,
+		"deletions":            len(perDeletion),
+		"origins_per_deletion": perDeletion,
+		"go_busy_cores":        used / elapsed,
 	})
 }

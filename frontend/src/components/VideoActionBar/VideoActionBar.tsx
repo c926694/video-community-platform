@@ -60,6 +60,10 @@ export function VideoActionBar({
   const tripleTriggeredRef = useRef(false)
   const toastTimerRef = useRef<number | null>(null)
   const burstTimerRef = useRef<number | null>(null)
+  const desiredLikeRef = useRef<boolean | null>(null)
+  const syncingLikeRef = useRef(false)
+  const interactionRef = useRef(interaction)
+  interactionRef.current = interaction
 
   const showToast = (type: 'info' | 'warn' | 'error', text: string) => {
     setToast({ type, text })
@@ -95,28 +99,49 @@ export function VideoActionBar({
     }, 750)
   }
 
-  const handleToggleLike = async () => {
+  const syncPendingLike = async () => {
+    if (syncingLikeRef.current) {
+      return
+    }
+    syncingLikeRef.current = true
+    try {
+      while (desiredLikeRef.current !== null) {
+        const wanted = desiredLikeRef.current
+        desiredLikeRef.current = null
+        try {
+          if (wanted) {
+            await interactionApi.likeVideo(bvid)
+          } else {
+            await interactionApi.unlikeVideo(bvid)
+          }
+        } catch (err) {
+          // 仅明确鉴权失败时回滚并引导登录；其余网络抖动保留乐观状态，由刷新最终一致。
+          if (err instanceof ApiError && (err.code === 10002 || err.code === 10003)) {
+            if (desiredLikeRef.current === null && interactionRef.current.liked === wanted) {
+              onInteractionChange({ ...interactionRef.current, liked: !wanted })
+              onStatDelta({ like_count: wanted ? -1 : 1 })
+            }
+            onRequireLogin()
+            break
+          }
+        }
+      }
+    } finally {
+      syncingLikeRef.current = false
+    }
+  }
+
+  const handleToggleLike = () => {
     if (!isLoggedIn) {
       onRequireLogin()
       return
     }
-    if (busy) {
-      return
-    }
-    setBusy(true)
-    try {
-      const res = interaction.liked
-        ? await interactionApi.unlikeVideo(bvid)
-        : await interactionApi.likeVideo(bvid)
-      onInteractionChange({ ...interaction, liked: res.liked })
-      if (res.delta !== 0) {
-        onStatDelta({ like_count: res.delta })
-      }
-    } catch (err) {
-      showToast('error', err instanceof ApiError ? err.message : '操作失败，请稍后重试')
-    } finally {
-      setBusy(false)
-    }
+    const nextLiked = !interaction.liked
+    // 乐观更新：点击瞬间切换按钮与计数，不等待后端返回。
+    onInteractionChange({ ...interaction, liked: nextLiked })
+    onStatDelta({ like_count: nextLiked ? 1 : -1 })
+    desiredLikeRef.current = nextLiked
+    void syncPendingLike()
   }
 
   const triggerTriple = async () => {
@@ -185,7 +210,7 @@ export function VideoActionBar({
       tripleTriggeredRef.current = false
       return
     }
-    void handleToggleLike()
+    handleToggleLike()
   }
 
   const openCoinModal = () => {

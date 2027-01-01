@@ -555,10 +555,12 @@ func verifyVideoCursors(t *testing.T, c userIntegration, app *App, access, userI
 		{1, 0, 9007199254740992, 10, 10.01},
 		{0, 1, 10, 12, 10.15},
 	}
+	var imported []string
 	insert := func(label string, category, status int, published *time.Time, created time.Time, plays, danmaku int64, score float64) string {
 		t.Helper()
 		id := ids.Next()
 		code := "BV" + strconv.FormatInt(id, 36)
+		imported = append(imported, code)
 		if _, err := tx.ExecContext(t.Context(), "INSERT INTO video (id,bv_id,author_id,category_id,title,status,published_at,created_at) VALUES (?,?,?,?,?,?,?,?)",
 			id, code, userID, category, label, status, published, created); err != nil {
 			t.Fatal(err)
@@ -583,6 +585,7 @@ func verifyVideoCursors(t *testing.T, c userIntegration, app *App, access, userI
 		t.Fatal(err)
 	}
 
+	registerFixtureVideos(t, app, imported...)
 	order := map[string][]int{
 		"latest": {0, 2, 1, 3, 4}, "play": {0, 2, 1, 3, 4}, "danmaku": {4, 3, 1, 0, 2}, "hot": {4, 3, 1, 2, 0},
 	}
@@ -646,6 +649,7 @@ func verifyVideoCursors(t *testing.T, c userIntegration, app *App, access, userI
 		}
 		legacy = append(legacy, code)
 	}
+	registerFixtureVideos(t, app, legacy...)
 	verifyCursorPages(t, c, videosURL, "", url.Values{"category_id": {"13"}}, "latest",
 		[]string{legacy[0], legacy[3], legacy[2], legacy[1]}, userID)
 }

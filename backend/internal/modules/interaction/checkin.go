@@ -2,6 +2,8 @@ package interaction
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/bits"
 	"sync"
@@ -82,6 +84,7 @@ func (s *Service) CheckinStatus(ctx context.Context, userID int64) (checkinRespo
 	return s.checkinStatusAt(ctx, userID, day, balance)
 }
 
+// EnsureDailyCheckin 按上海日期为当天首次访问的用户发放硬币。
 func (s *Service) EnsureDailyCheckin(ctx context.Context, userID int64) (justCheckedIn bool, balance int, err error) {
 	day, err := shanghaiNow()
 	if err != nil {
@@ -91,31 +94,17 @@ func (s *Service) EnsureDailyCheckin(ctx context.Context, userID int64) (justChe
 	if s.dailyCheckins.contains(date, userID) {
 		return false, 0, nil
 	}
+	// 1. 月度位图只有四字节，一次读取即可区分缺键和当日未置位。
 	month := monthStart(day)
-	key := bitmapKey(userID, month)
-	offset := int64(day.Day() - 1)
-	bit, err := s.store.redis.GetBit(ctx, key, offset).Result()
+	payload, err := s.monthBitmap(ctx, userID, month)
 	if err != nil {
 		return false, 0, err
 	}
-	if bit == 1 {
+	if dayMask(payload, day.Day())&1 != 0 {
 		s.dailyCheckins.remember(date, userID)
 		return false, 0, nil
 	}
-
-	// 缺键时先恢复当月记录，再判定是否需要发放奖励。
-	if _, err := s.ensureBitmap(ctx, userID, month); err != nil {
-		return false, 0, err
-	}
-	bit, err = s.store.redis.GetBit(ctx, key, offset).Result()
-	if err != nil {
-		return false, 0, err
-	}
-	if bit == 1 {
-		s.dailyCheckins.remember(date, userID)
-		return false, 0, nil
-	}
-
+	// 2. 并发首访由用户与日期唯一键裁决，只有首次写入者发奖。
 	err = s.store.inTransaction(ctx, func(ctx context.Context) error {
 		// 唯一日期记录负责去重，签到与奖励在同一事务提交。
 		inserted, err := s.store.insertCheckin(ctx, s.ids.Next(), userID, date)
@@ -130,11 +119,11 @@ func (s *Service) EnsureDailyCheckin(ctx context.Context, userID int64) (justChe
 		return false, 0, err
 	}
 
-	// 重复请求也修复位图，确保数据库提交后异常退出可以恢复。
-	if _, err := s.ensureBitmap(ctx, userID, month); err != nil {
-		return false, 0, err
-	}
+	// 3. 重试也修复缓存。若事务期间键被淘汰，先恢复完整月份，再原子置位。
+	key := bitmapKey(userID, month)
+	offset := int64(day.Day() - 1)
 	_, err = s.store.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.SetNX(ctx, key, payload, bitmapTTL)
 		pipe.SetBit(ctx, key, offset, 1)
 		pipe.Expire(ctx, key, bitmapTTL)
 		return nil
@@ -146,24 +135,16 @@ func (s *Service) EnsureDailyCheckin(ctx context.Context, userID int64) (justChe
 	return justCheckedIn, balance, nil
 }
 
+// checkinStatusAt 组装签到日历、余额和连续天数。
 func (s *Service) checkinStatusAt(ctx context.Context, userID int64, day time.Time, balance int) (checkinResponse, error) {
 	month := monthStart(day)
-	key, err := s.ensureBitmap(ctx, userID, month)
+	payload, err := s.monthBitmap(ctx, userID, month)
 	if err != nil {
 		return checkinResponse{}, err
 	}
-	var todayCmd, totalCmd *redis.IntCmd
-	var maskCmd *redis.IntSliceCmd
-	if _, err := s.store.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		todayCmd = pipe.GetBit(ctx, key, int64(day.Day()-1))
-		totalCmd = pipe.BitCount(ctx, key, nil)
-		maskCmd = pipe.BitField(ctx, key, "GET", fmt.Sprintf("u%d", day.Day()), "0")
-		return nil
-	}); err != nil {
-		return checkinResponse{}, err
-	}
-	today, total, mask := todayCmd.Val(), totalCmd.Val(), uint64(maskCmd.Val()[0])
-	dates := make([]int, 0, int(total))
+	mask := dayMask(payload, day.Day())
+	today := mask & 1
+	dates := make([]int, 0, bits.OnesCount64(mask))
 	for date := 1; date <= day.Day(); date++ {
 		if mask&(1<<uint(day.Day()-date)) != 0 {
 			dates = append(dates, date)
@@ -183,14 +164,14 @@ func (s *Service) checkinStatusAt(ctx context.Context, userID int64, day time.Ti
 		MonthDays: month.AddDate(0, 1, -1).Day(), StreakDays: streak, CheckedDates: dates, CoinBalance: balance}, nil
 }
 
-func (s *Service) bitmapMask(ctx context.Context, key string, day int) (uint64, error) {
-	values, err := s.store.redis.BitField(ctx, key, "GET", fmt.Sprintf("u%d", day), "0").Result()
-	if err != nil {
-		return 0, err
-	}
-	return uint64(values[0]), nil
+// dayMask 按 Redis 高位在前的约定提取从月初至指定日期的签到位。
+func dayMask(payload []byte, day int) uint64 {
+	var month [4]byte
+	copy(month[:], payload)
+	return uint64(binary.BigEndian.Uint32(month[:]) >> uint(32-day))
 }
 
+// checkinStreak 仅在连续签到跨月时查询上个月。
 func (s *Service) checkinStreak(ctx context.Context, userID int64, month time.Time, mask uint64, days int) (int, error) {
 	streak := 0
 	for {
@@ -201,36 +182,39 @@ func (s *Service) checkinStreak(ctx context.Context, userID int64, month time.Ti
 		}
 		previous := month.AddDate(0, 0, -1)
 		month = monthStart(previous)
-		key, err := s.ensureBitmap(ctx, userID, month)
+		payload, err := s.monthBitmap(ctx, userID, month)
 		if err != nil {
 			return 0, err
 		}
 		days = previous.Day()
-		mask, err = s.bitmapMask(ctx, key, days)
-		if err != nil {
-			return 0, err
-		}
+		mask = dayMask(payload, days)
 	}
 }
 
-func (s *Service) ensureBitmap(ctx context.Context, userID int64, month time.Time) (string, error) {
+// monthBitmap 读取月度签到记录，缺失时用数据库恢复，避免覆盖其他实例的新签到。
+func (s *Service) monthBitmap(ctx context.Context, userID int64, month time.Time) ([]byte, error) {
 	key := bitmapKey(userID, month)
-	count, err := s.store.redis.Exists(ctx, key).Result()
-	if err != nil {
-		return "", err
+	data, err := s.store.redis.Get(ctx, key).Bytes()
+	if !errors.Is(err, redis.Nil) {
+		return data, err
 	}
-	if count > 0 {
-		return key, nil
-	}
+	// 仅冷启动查询 MySQL。
 	days, err := s.store.checkinDays(ctx,
 		userID, month.Format("2006-01-02"), month.AddDate(0, 1, 0).Format("2006-01-02"))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	payload := make([]byte, 4)
 	for _, day := range days {
 		offset := day - 1
 		payload[offset/8] |= 1 << uint(7-offset%8)
 	}
-	return key, s.store.redis.SetNX(ctx, key, payload, bitmapTTL).Err()
+	stored, err := s.store.redis.SetNX(ctx, key, payload, bitmapTTL).Result()
+	if err != nil {
+		return nil, err
+	}
+	if !stored {
+		return s.store.redis.Get(ctx, key).Bytes()
+	}
+	return payload, nil
 }

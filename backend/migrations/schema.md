@@ -23,7 +23,7 @@
 | `coin_balance` | `INT` | `0` | 否 | 可使用的代币余额 | — |
 | `follower_count` | `INT` | `0` | 否 | 粉丝数量 | — |
 | `following_count` | `INT` | `0` | 否 | 关注数量 | — |
-| `version` | `INT` | `0` | 否 | 代币余额更新使用的乐观锁版本号 | — |
+| `version` | `INT` | `0` | 否 | 余额变化时递增的版本号，扣款通过余额条件更新 | — |
 | `status` | `TINYINT` | `1` | 否 | 账号状态（1 正常，2 封禁） | — |
 | `created_at` | `DATETIME` | `CURRENT_TIMESTAMP` | 否 | 注册时间 | — |
 | `updated_at` | `DATETIME` | `CURRENT_TIMESTAMP` | 否 | 更新时间。更新记录时自动写入当前时间 | — |
@@ -71,7 +71,7 @@
 | `chunk_size` | `INT` | `0` | 否 | 单个分片的字节数，秒传时为 0 | — |
 | `total_chunks` | `INT` | `0` | 否 | 分片总数，秒传时为 0 | — |
 | `object_key` | `VARCHAR(512)` | 无 | 否 | MinIO 目标对象键 | — |
-| `status` | `TINYINT` | `0` | 否 | 上传状态（0 上传中，1 已合并或秒传完成，2 已取消或过期） | — |
+| `status` | `TINYINT` | `0` | 否 | 上传状态（0 上传中，1 已完成，2 已取消或过期，3 合并待确认，4 取消待确认） | — |
 | `created_at` | `DATETIME` | `CURRENT_TIMESTAMP` | 否 | 创建时间 | — |
 | `updated_at` | `DATETIME` | `CURRENT_TIMESTAMP` | 否 | 更新时间。更新记录时自动写入当前时间 | — |
 
@@ -581,6 +581,57 @@
 | `idx_notification_receiver_unread` | 索引 | `receiver_id`、`is_read`、`notify_type` | 按分类统计未读通知，支持批量标记已读。 |
 
 - 异步写入重试沿用同一条通知的 `id`。
+
+## like 模块
+
+### `like_record` 统一点赞关系表
+
+保存全站各业务（视频、评论、动态等）的有效点赞记录，取消点赞直接删除记录。
+
+| 字段 | 类型 | 默认值 | 可为空 | 业务说明 | 逻辑外键 |
+| --- | --- | --- | --- | --- | --- |
+| `id` | `BIGINT` | 无 | 否 | 点赞记录主键 ID | — |
+| `biz_type` | `TINYINT` | 无 | 否 | 业务类型（1 视频，2 评论，3 动态） | — |
+| `target_id` | `BIGINT` | 无 | 否 | 点赞目标实体 ID | `video.id`、`comment.id` 或 `dynamic_post.id`，取决于 `biz_type` |
+| `user_id` | `BIGINT` | 无 | 否 | 点赞用户 ID | `user.id` |
+| `created_at` | `DATETIME(3)` | `CURRENT_TIMESTAMP(3)` | 否 | 点赞时间，精确到毫秒用于按最近点赞排序 | — |
+
+| 索引名称 | 类型 | 字段及顺序 | 用途 |
+| --- | --- | --- | --- |
+| `PRIMARY` | 主键 | `id` | 唯一标识记录。 |
+| `uk_like_biz_user_target` | 唯一索引 | `biz_type`、`user_id`、`target_id` | 防止重复点赞、精准删除取消记录并支持覆盖索引批量查点赞状态。 |
+| `idx_like_user_time` | 普通索引 | `biz_type`、`user_id`、`created_at DESC`、`target_id DESC` | 冷启动或缓存过期回源加载最近点赞以及超限分页降级查询。 |
+
+### `like_stat` 统一点赞计数表
+
+保存全站各业务目标的累计有效点赞数，作为点赞域的统一计数真源。
+
+| 字段 | 类型 | 默认值 | 可为空 | 业务说明 | 逻辑外键 |
+| --- | --- | --- | --- | --- | --- |
+| `biz_type` | `TINYINT` | 无 | 否 | 业务类型（1 视频，2 评论，3 动态） | — |
+| `target_id` | `BIGINT` | 无 | 否 | 点赞目标实体 ID | `video.id`、`comment.id` 或 `dynamic_post.id`，取决于 `biz_type` |
+| `like_count` | `BIGINT` | `0` | 否 | 累计有效点赞数 | — |
+| `updated_at` | `DATETIME` | `CURRENT_TIMESTAMP` | 否 | 最近一次统计更新时间。更新记录时自动写入当前时间 | — |
+
+| 索引名称 | 类型 | 字段及顺序 | 用途 |
+| --- | --- | --- | --- |
+| `PRIMARY` | 联合主键 | `biz_type`、`target_id` | 唯一标识业务目标计数记录。 |
+
+### `like_stat_event` 点赞计数聚合事件处理记录表
+
+保存已应用到 `like_stat` 的聚合批次事件 ID，确保 Worker 重发或 MQ 重投时绝不重复累加。
+
+| 字段 | 类型 | 默认值 | 可为空 | 业务说明 | 逻辑外键 |
+| --- | --- | --- | --- | --- | --- |
+| `id` | `BIGINT` | 无 | 否 | 已处理的点赞计数聚合事件 ID | — |
+| `biz_type` | `TINYINT` | 无 | 否 | 业务类型（1 视频，2 评论，3 动态） | — |
+| `target_id` | `BIGINT` | 无 | 否 | 点赞目标实体 ID | — |
+| `applied_at` | `DATETIME` | `CURRENT_TIMESTAMP` | 否 | 增量写入统计的时间 | — |
+
+| 索引名称 | 类型 | 字段及顺序 | 用途 |
+| --- | --- | --- | --- |
+| `PRIMARY` | 主键 | `id` | 按事件 ID 去重。 |
+| `idx_like_stat_event_target` | 普通索引 | `biz_type`、`target_id` | 按业务目标查询已应用事件。 |
 
 ### `social_outbox` 社交事件待投递记录表
 

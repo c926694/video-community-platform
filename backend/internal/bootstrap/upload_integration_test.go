@@ -198,6 +198,13 @@ func (c userIntegration) verifyVideoUpload(t *testing.T, cfg config.Config, obje
 	if complete.Status != 1 || complete.ObjectKey != initialized.ObjectKey || complete.ID != initialized.ID {
 		t.Fatalf("视频合片响应不符: %+v", complete)
 	}
+	// 页面丢失成功响应时，重复完成应返回同一对象，取消不能推翻已完成状态。
+	var retry videoTask
+	c.call(t, http.MethodPost, taskPath+"/complete", access, nil, 0, &retry)
+	if retry.ID != complete.ID || retry.Status != 1 || retry.ObjectKey != complete.ObjectKey {
+		t.Fatalf("重试回执不符: %+v", retry)
+	}
+	c.call(t, http.MethodPost, taskPath+"/abort", access, nil, 20002, nil)
 	merged, err := objects.GetObject(t.Context(), cfg.MinIO.Bucket, initialized.ObjectKey, miniogo.GetObjectOptions{})
 	if err != nil {
 		t.Fatal(err)

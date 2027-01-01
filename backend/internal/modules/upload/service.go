@@ -109,6 +109,7 @@ func (s *Service) reusableKey(ctx context.Context, input videoInput) (string, er
 	return "", nil
 }
 
+// resumeVideo 复用在途分片，并核对上次合并是否已生效。
 func (s *Service) resumeVideo(ctx context.Context, userID int64, input videoInput) (initResponse, bool, error) {
 	record, err := s.store.activeTask(ctx, userID, input.FileHash, input.FileSize)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -117,12 +118,27 @@ func (s *Service) resumeVideo(ctx context.Context, userID int64, input videoInpu
 	if err != nil {
 		return initResponse{}, false, err
 	}
+	// 1. 客户端重新选择文件时，先恢复已有任务，不能重复发起合并。
+	if record.Status != statusUploading {
+		if err := s.reconcile(ctx, &record); err != nil {
+			return initResponse{}, false, err
+		}
+		if record.Status == statusCanceled {
+			return initResponse{}, false, nil
+		}
+		result := initResult(record, []minio.UploadedPart{})
+		result.Instant = record.Status == statusCompleted
+		if result.Instant {
+			result.ChunkSize, result.TotalChunks = 0, 0
+		}
+		return result, true, nil
+	}
+	// 2. 兼容旧版本合并成功后未能写回状态的任务。
 	parts, err := s.objects.ListObjectParts(ctx, record.ObjectKey, *record.UploadID)
 	if errors.Is(err, minio.ErrUploadNotFound) {
 		info, statErr := s.objects.StatObject(ctx, record.ObjectKey)
 		if statErr == nil && info.Size == record.FileSize {
-			// 合片完成但任务尚未更新时，复用已经合并的对象。
-			if _, err := s.Complete(ctx, userID, record.ID, nil); err != nil {
+			if err := s.move(ctx, &record, statusCompleted, time.Time{}); err != nil {
 				return initResponse{}, false, err
 			}
 			result := initResult(record, []minio.UploadedPart{})
@@ -133,7 +149,7 @@ func (s *Service) resumeVideo(ctx context.Context, userID int64, input videoInpu
 		if statErr != nil && !errors.Is(statErr, minio.ErrObjectNotFound) {
 			return initResponse{}, false, statErr
 		}
-		return initResponse{}, false, s.store.setStatus(ctx, record.ID, statusCanceled)
+		return initResponse{}, false, s.abortTask(ctx, record, time.Time{})
 	}
 	if err != nil {
 		return initResponse{}, false, err
@@ -160,14 +176,16 @@ func (s *Service) newVideoUpload(ctx context.Context, record task, input videoIn
 	return initResult(record, []minio.UploadedPart{}), nil
 }
 
+// initResult 组装上传初始化和续传共用的回执。
 func initResult(record task, parts []minio.UploadedPart) initResponse {
-	return initResponse{TaskID: record.ID, ObjectKey: record.ObjectKey,
+	return initResponse{Status: record.Status, TaskID: record.ID, ObjectKey: record.ObjectKey,
 		ChunkSize: record.ChunkSize, TotalChunks: record.TotalChunks, UploadedParts: parts}
 }
 
+// PartURLs 仅为仍在上传的任务签发分片地址。
 func (s *Service) PartURLs(ctx context.Context, userID, taskID int64, numbers []int) (partURLResponse, error) {
 	// 签名前确认调用者拥有该任务且任务处于上传状态。
-	record, err := s.ownedTask(ctx, userID, taskID, false)
+	record, err := s.ownedTask(ctx, userID, taskID)
 	if err != nil {
 		return partURLResponse{}, err
 	}
@@ -188,102 +206,219 @@ func (s *Service) PartURLs(ctx context.Context, userID, taskID int64, numbers []
 	return result, nil
 }
 
+// Complete 重复请求只核实已有合并结果，成功后可重复读取同一回执。
 func (s *Service) Complete(ctx context.Context, userID, taskID int64, submitted []submittedPart) (completeResponse, error) {
-	var result completeResponse
-	var invalidSize bool
-	err := s.store.inTransaction(ctx, func(ctx context.Context) error {
-		// 合片与取消共用同一行锁，避免同一个任务同时变更状态。
-		record, err := s.ownedTask(ctx, userID, taskID, true)
-		if err != nil {
-			return err
-		}
-		if record.Status != statusUploading {
-			return errcode.InvalidUploadState
-		}
-		// 分片清单和合并结果均以 MinIO 返回的信息为准。
-		if err := s.mergeParts(ctx, record, submitted); err != nil {
-			return err
-		}
-		info, err := s.objects.StatObject(ctx, record.ObjectKey)
-		if errors.Is(err, minio.ErrObjectNotFound) {
-			return errcode.InvalidUploadState
-		}
-		if err != nil {
-			return err
-		}
-		if info.Size != record.FileSize {
-			if err := s.objects.RemoveObject(ctx, record.ObjectKey); err != nil {
-				return err
-			}
-			invalidSize = true
-			return s.store.setStatus(ctx, record.ID, statusCanceled)
-		}
-		if err := s.store.setStatus(ctx, record.ID, statusCompleted); err != nil {
-			return err
-		}
-		result = completeResponse{TaskID: record.ID, ObjectKey: record.ObjectKey, Status: statusCompleted}
-		return nil
-	})
+	// 1. 校验归属，已完成或处理中时不再发送合并指令。
+	record, err := s.ownedTask(ctx, userID, taskID)
 	if err != nil {
 		return completeResponse{}, err
 	}
-	if invalidSize {
-		return completeResponse{}, errcode.InvalidUploadParts
+	if record.Status == statusUploading {
+		if err := s.startMerge(ctx, &record, submitted); err != nil {
+			return completeResponse{}, err
+		}
 	}
-	return result, nil
+	// 2. 以最终对象为准。确认前不得向调用方报告完成。
+	if record.Status == statusMerging {
+		if err := s.reconcile(ctx, &record); err != nil {
+			return completeResponse{}, err
+		}
+	}
+	if record.Status != statusCompleted && record.Status != statusMerging {
+		return completeResponse{}, errcode.InvalidUploadState
+	}
+	return completeResponse{TaskID: record.ID, ObjectKey: record.ObjectKey, Status: record.Status}, nil
 }
 
-func (s *Service) mergeParts(ctx context.Context, record task, submitted []submittedPart) error {
+// move 执行条件更新，允许并发核实者读取已经提交的相同终态。
+func (s *Service) move(ctx context.Context, record *task, to int, cutoff time.Time) error {
+	changed, err := s.store.transition(ctx, record.ID, record.Status, to, cutoff)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		current, err := s.store.byID(ctx, record.ID)
+		if err != nil {
+			return err
+		}
+		*record = current
+		if current.Status != to || to == statusMerging || to == statusCanceling {
+			return errcode.InvalidUploadState
+		}
+	}
+	record.Status = to
+	return nil
+}
+
+// startMerge 在取得执行权前完成只读校验，避免无效分片占住任务。
+func (s *Service) startMerge(ctx context.Context, record *task, submitted []submittedPart) error {
+	// 1. 分片校验失败时保持上传中，允许补传。
 	actual, err := s.objects.ListObjectParts(ctx, record.ObjectKey, *record.UploadID)
 	if errors.Is(err, minio.ErrUploadNotFound) {
-		// 已合并的任务在外层直接检查对象大小。
-		return nil
+		// 分片会话从未进入本次合并，不能将失效会话误记为正在合并。
+		latest, readErr := s.store.byID(ctx, record.ID)
+		if readErr != nil {
+			return readErr
+		}
+		*record = latest
+		if record.Status != statusUploading {
+			return nil
+		}
+		info, statErr := s.objects.StatObject(ctx, record.ObjectKey)
+		if errors.Is(statErr, minio.ErrObjectNotFound) {
+			return errcode.InvalidUploadState
+		}
+		if statErr != nil {
+			return statErr
+		}
+		if info.Size != record.FileSize {
+			return errcode.InvalidUploadParts
+		}
+		return s.move(ctx, record, statusCompleted, time.Time{})
 	}
 	if err != nil {
 		return err
 	}
-	if len(actual) != record.TotalChunks {
+	parts, err := validatedParts(*record, actual, submitted)
+	if err != nil {
+		return err
+	}
+	// 2. 合并、取消与清理只有一个能从上传中转出。
+	if err := s.move(ctx, record, statusMerging, time.Time{}); err != nil {
+		if errors.Is(err, errcode.InvalidUploadState) && (record.Status == statusMerging || record.Status == statusCompleted) {
+			return nil
+		}
+		return err
+	}
+	// 3. 网络中断不代表合并失败，保留状态供详情与后台核实。
+	err = s.objects.CompleteMultipartUpload(ctx, record.ObjectKey, *record.UploadID, parts)
+	if errors.Is(err, minio.ErrInvalidParts) {
+		if resetErr := s.move(ctx, record, statusUploading, time.Time{}); resetErr != nil {
+			return resetErr
+		}
 		return errcode.InvalidUploadParts
+	}
+	if err != nil {
+		s.logger.WarnContext(ctx, "合并结果待核实", "task_id", record.ID, "error", err)
+	}
+	return nil
+}
+
+// validatedParts 核对对象存储中的分片编号、大小与客户端提交的 ETag。
+func validatedParts(record task, actual []minio.UploadedPart, submitted []submittedPart) ([]minio.CompletePart, error) {
+	if len(actual) != record.TotalChunks {
+		return nil, errcode.InvalidUploadParts
 	}
 	slices.SortFunc(actual, func(a, b minio.UploadedPart) int { return a.PartNumber - b.PartNumber })
 	parts := make([]minio.CompletePart, len(actual))
 	for i, part := range actual {
 		expectedSize := min(int64(record.ChunkSize), record.FileSize-int64(i)*int64(record.ChunkSize))
 		if part.PartNumber != i+1 || part.Size != expectedSize {
-			return errcode.InvalidUploadParts
+			return nil, errcode.InvalidUploadParts
 		}
 		parts[i] = minio.CompletePart{PartNumber: part.PartNumber, ETag: part.ETag}
 	}
 	for _, part := range submitted {
 		if part.PartNumber > len(parts) || strings.Trim(part.ETag, "\"") != strings.Trim(parts[part.PartNumber-1].ETag, "\"") {
-			return errcode.InvalidUploadParts
+			return nil, errcode.InvalidUploadParts
 		}
 	}
-	return s.objects.CompleteMultipartUpload(ctx, record.ObjectKey, *record.UploadID, parts)
+	return parts, nil
 }
 
+// Abort 取消用户自己的上传任务。
 func (s *Service) Abort(ctx context.Context, userID, taskID int64) error {
-	return s.store.inTransaction(ctx, func(ctx context.Context) error {
-		// 取消前持有同一任务的行锁。
-		record, err := s.ownedTask(ctx, userID, taskID, true)
+	record, err := s.ownedTask(ctx, userID, taskID)
+	if err != nil {
+		return err
+	}
+	if record.Status == statusCanceling {
+		if err := s.reconcile(ctx, &record); err != nil {
+			return err
+		}
+		if record.Status == statusCanceled {
+			return nil
+		}
+		if record.Status == statusCanceling {
+			return s.finishAbort(ctx, &record)
+		}
+	}
+	return s.abortTask(ctx, record, time.Time{})
+}
+
+// abortTask 在外部调用之前排除合并中的任务，清理与用户取消遵循同一规则。
+func (s *Service) abortTask(ctx context.Context, record task, cutoff time.Time) error {
+	if record.Status != statusUploading {
+		return errcode.InvalidUploadState
+	}
+	if err := s.move(ctx, &record, statusCanceling, cutoff); err != nil {
+		return err
+	}
+	return s.finishAbort(ctx, &record)
+}
+
+// finishAbort 只终止本任务的分片会话，不删除已合并对象。
+func (s *Service) finishAbort(ctx context.Context, record *task) error {
+	if record.UploadID != nil {
+		err := s.objects.AbortMultipartUpload(ctx, record.ObjectKey, *record.UploadID)
+		if errors.Is(err, minio.ErrUploadNotFound) {
+			if err := s.reconcile(ctx, record); err != nil {
+				return err
+			}
+			if record.Status != statusCanceled {
+				return errcode.InvalidUploadState
+			}
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if record.Status != statusUploading {
-			return errcode.InvalidUploadState
-		}
-		if err := s.objects.AbortMultipartUpload(ctx, record.ObjectKey, *record.UploadID); err != nil && !errors.Is(err, minio.ErrUploadNotFound) {
-			return err
-		}
-		return s.store.setStatus(ctx, taskID, statusCanceled)
-	})
+	}
+	return s.move(ctx, record, statusCanceled, time.Time{})
 }
 
+// reconcile 核对任务独有的对象键和分片会话。结果不明时保留原状态，禁止重发合并。
+func (s *Service) reconcile(ctx context.Context, record *task) error {
+	// 1. 成品大小正确即可恢复丢失的成功回执。
+	info, err := s.objects.StatObject(ctx, record.ObjectKey)
+	if err == nil {
+		if info.Size != record.FileSize {
+			// 成品已存在且大小明确不符，才清理该任务的独立对象。
+			if err := s.objects.RemoveObject(ctx, record.ObjectKey); err != nil && !errors.Is(err, minio.ErrObjectNotFound) {
+				return err
+			}
+			if err := s.move(ctx, record, statusCanceled, time.Time{}); err != nil {
+				return err
+			}
+			return errcode.InvalidUploadParts
+		}
+		return s.move(ctx, record, statusCompleted, time.Time{})
+	}
+	if !errors.Is(err, minio.ErrObjectNotFound) {
+		return err
+	}
+	// 2. 分片仍在不代表合并已结束，缺少成品也不是接管的依据。
+	_, err = s.objects.ListObjectParts(ctx, record.ObjectKey, *record.UploadID)
+	if errors.Is(err, minio.ErrUploadNotFound) {
+		if record.Status == statusCanceling {
+			return s.move(ctx, record, statusCanceled, time.Time{})
+		}
+		return nil
+	}
+	return err
+}
+
+// Detail 查询用户的分片上传进度。
 func (s *Service) Detail(ctx context.Context, userID, taskID int64) (detailResponse, error) {
 	// 读取任务归属；只有上传中的任务需要查询分片。
-	record, err := s.ownedTask(ctx, userID, taskID, false)
+	record, err := s.ownedTask(ctx, userID, taskID)
 	if err != nil {
 		return detailResponse{}, err
+	}
+	if record.Status == statusMerging || record.Status == statusCanceling {
+		if err := s.reconcile(ctx, &record); err != nil {
+			return detailResponse{}, err
+		}
 	}
 	parts := []minio.UploadedPart{}
 	if record.Status == statusUploading {
@@ -299,8 +434,9 @@ func (s *Service) Detail(ctx context.Context, userID, taskID int64) (detailRespo
 		Status: record.Status, UploadedParts: parts}, nil
 }
 
-func (s *Service) ownedTask(ctx context.Context, userID, taskID int64, lock bool) (task, error) {
-	record, err := s.store.byID(ctx, taskID, lock)
+// ownedTask 读取并核验任务的上传者。
+func (s *Service) ownedTask(ctx context.Context, userID, taskID int64) (task, error) {
+	record, err := s.store.byID(ctx, taskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return task{}, errcode.UploadNotFound
 	}

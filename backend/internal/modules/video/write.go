@@ -15,27 +15,29 @@ import (
 	"simple_bilibili/backend/internal/pkg/media"
 )
 
+// Create 在事务外准备封面与投稿元数据，事务内一次提交稿件和关联数据。
 func (s *Service) Create(ctx context.Context, authorID int64, input draftInput) (videoDetail, error) {
 	now := time.Now().UTC().Truncate(time.Second)
 	id := s.ids.Next()
 	row := video{ID: id, BVID: videoCode(id), AuthorID: authorID, CreatedAt: now, Status: statusTranscoding, ScheduledPublishAt: input.ScheduledPublishAt}
-	var parts []part
-	var promotedCoverKey string
-	err := s.store.inTransaction(ctx, func(ctx context.Context) error {
-		// 先核验关联对象，再写入稿件、分 P 和统计。
-		var err error
-		promotedCoverKey, err = s.applyMetadata(ctx, &row, input)
-		if err != nil {
-			return err
-		}
-		parts, err = s.prepareParts(ctx, row, *input.Parts, nil)
-		if err != nil {
-			return err
-		}
-		summarize(&row, parts, time.Now().UTC())
-		if err := s.store.insertVideo(ctx, row); err != nil {
-			return err
-		}
+	// 1. 先校验元数据、分集和封面，减少持有连接的时间。
+	if err := s.applyMetadata(ctx, &row, input); err != nil {
+		return videoDetail{}, err
+	}
+	parts, err := s.prepareParts(ctx, row, *input.Parts, nil)
+	if err != nil {
+		return videoDetail{}, err
+	}
+	promotedCoverKey, err := s.prepareCover(ctx, authorID, &input)
+	if err != nil {
+		return videoDetail{}, err
+	}
+	if input.CoverURL != nil {
+		row.CoverURL = *input.CoverURL
+	}
+	summarize(&row, parts, time.Now().UTC())
+	// 2. 预登记后将稿件、分集、统计和待投递事件一起提交。
+	err = s.createRegistered(ctx, row, func(ctx context.Context) error {
 		for _, p := range parts {
 			if err := s.store.insertPart(ctx, p); err != nil {
 				return err
@@ -56,7 +58,7 @@ func (s *Service) Create(ctx context.Context, authorID int64, input draftInput) 
 	})
 	if err != nil {
 		if promotedCoverKey != "" {
-			s.removeCoverQuietly(ctx, promotedCoverKey, "回滚删除已转正封面失败")
+			s.discardUnusedCover(ctx, promotedCoverKey)
 		}
 		return videoDetail{}, err
 	}
@@ -64,10 +66,55 @@ func (s *Service) Create(ctx context.Context, authorID int64, input draftInput) 
 	return s.finishWrite(ctx, video{}, row, parts)
 }
 
+// createRegistered 限制预登记到插入的间隔，后续分集写入不占用该时间预算。
+func (s *Service) createRegistered(ctx context.Context, row video, finish func(context.Context) error) error {
+	// 1. 预登记可能多放行回滚编号，但不会把 Redis 网络等待带入持锁事务。
+	start := time.Now()
+	if err := s.store.registerCode(ctx, row.BVID); err != nil {
+		return err
+	}
+	// 2. 超过重建等待窗口后不得提交，避免旧一批登记越过扫描游标。
+	return s.store.inTransaction(ctx, func(ctx context.Context) error {
+		if err := s.store.insertVideo(ctx, row); err != nil {
+			return err
+		}
+		if time.Since(start) >= registrationWindow {
+			return fmt.Errorf("视频编号登记超时: %w", context.DeadlineExceeded)
+		}
+		return finish(ctx)
+	})
+}
+
+// Edit 在事务外处理封面，在短事务中复核归属、状态并保存变更。
 func (s *Service) Edit(ctx context.Context, authorID int64, code string, input draftInput) (videoDetail, error) {
 	var previous, row video
 	var parts []part
+	// 1. 只有变更封面才需提前确认权限，避免未授权的对象操作。
 	var promotedCoverKey string
+	if input.CoverURL != nil && *input.CoverURL != "" {
+		current, err := s.store.byCode(ctx, code, false)
+		if errors.Is(err, sql.ErrNoRows) {
+			return videoDetail{}, errcode.VideoNotFound
+		}
+		if err != nil {
+			return videoDetail{}, err
+		}
+		if current.AuthorID != authorID {
+			return videoDetail{}, errcode.Forbidden
+		}
+		if current.Status == statusWithdrawn {
+			return videoDetail{}, errcode.InvalidVideoState
+		}
+		if *input.CoverURL == current.CoverURL {
+			input.CoverURL = nil
+		} else {
+			promotedCoverKey, err = s.prepareCover(ctx, authorID, &input)
+			if err != nil {
+				return videoDetail{}, err
+			}
+		}
+	}
+	// 2. 重新读取加锁后的最新稿件，保留并发转码的结果。
 	err := s.store.inTransaction(ctx, func(ctx context.Context) error {
 		// 编辑与转码状态更新使用同一稿件行锁。
 		var err error
@@ -80,9 +127,12 @@ func (s *Service) Edit(ctx context.Context, authorID int64, code string, input d
 		}
 		previous = row
 		// 更新提交的字段并核验新的分区、封面。
-		promotedCoverKey, err = s.applyMetadata(ctx, &row, input)
-		if err != nil {
+		if err := s.applyMetadata(ctx, &row, input); err != nil {
 			return err
+		}
+		if input.CoverURL != nil && *input.CoverURL != row.CoverURL {
+			row.CoverURL = *input.CoverURL
+			row.CoverThumbURL = ""
 		}
 		if input.Parts != nil {
 			// 保留现有分 P 的转码结果，读取追加分 P 的上传任务。
@@ -107,7 +157,7 @@ func (s *Service) Edit(ctx context.Context, authorID int64, code string, input d
 	})
 	if err != nil {
 		if promotedCoverKey != "" {
-			s.removeCoverQuietly(ctx, promotedCoverKey, "回滚删除已转正封面失败")
+			s.discardUnusedCover(ctx, promotedCoverKey)
 		}
 		return videoDetail{}, err
 	}
@@ -265,7 +315,8 @@ func (s *Service) ownedVideo(ctx context.Context, authorID int64, code string) (
 	return row, nil
 }
 
-func (s *Service) applyMetadata(ctx context.Context, row *video, input draftInput) (string, error) {
+// applyMetadata 仅更新输入指定的字段，封面已在事务外准备。
+func (s *Service) applyMetadata(ctx context.Context, row *video, input draftInput) error {
 	if input.Title != nil {
 		row.Title = *input.Title
 	}
@@ -275,45 +326,56 @@ func (s *Service) applyMetadata(ctx context.Context, row *video, input draftInpu
 	if input.CategoryID != nil {
 		enabled, err := s.store.categoryEnabled(ctx, *input.CategoryID)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if !enabled {
-			return "", errcode.CategoryNotFound
+			return errcode.CategoryNotFound
 		}
 		row.CategoryID = input.CategoryID
 	}
-	var promotedKey string
-	if input.CoverURL != nil && *input.CoverURL != row.CoverURL {
-		nextCover := *input.CoverURL
-		if nextCover != "" {
-			if strings.HasPrefix(nextCover, "/storage/tmp/covers/") {
-				promoted, err := media.PromoteOwnedImage(ctx, s.objects, "covers", row.AuthorID, nextCover)
-				if errors.Is(err, media.ErrInvalidImage) {
-					return "", errcode.InvalidVideoCover
-				}
-				if err != nil {
-					return "", err
-				}
-				nextCover = promoted
-				if key, ok := media.PublicImageKey("covers", promoted); ok {
-					promotedKey = key
-				}
-			} else {
-				err := media.VerifyOwnedImage(ctx, s.objects, "covers", row.AuthorID, nextCover)
-				if errors.Is(err, media.ErrInvalidImage) {
-					return "", errcode.InvalidVideoCover
-				}
-				if err != nil {
-					return "", err
-				}
-			}
-		}
-		row.CoverURL = nextCover
-		row.CoverThumbURL = ""
-	}
-	return promotedKey, nil
+
+	return nil
 }
 
+// prepareCover 校验或转存作者的封面，并返回回滚时需要清理的对象键。
+func (s *Service) prepareCover(ctx context.Context, authorID int64, input *draftInput) (string, error) {
+	if input.CoverURL == nil || *input.CoverURL == "" {
+		return "", nil
+	}
+	url := *input.CoverURL
+	var key string
+	var err error
+	if strings.HasPrefix(url, "/storage/tmp/covers/") {
+		url, err = media.PromoteOwnedImage(ctx, s.objects, "covers", authorID, url)
+		key, _ = media.PublicImageKey("covers", url)
+	} else {
+		err = media.VerifyOwnedImage(ctx, s.objects, "covers", authorID, url)
+	}
+	if errors.Is(err, media.ErrInvalidImage) {
+		return "", errcode.InvalidVideoCover
+	}
+	if err != nil {
+		return "", err
+	}
+	input.CoverURL = &url
+	return key, nil
+}
+
+// discardUnusedCover 在提交结果不确定时先查引用，避免删除其他稿件正在使用的封面。
+func (s *Service) discardUnusedCover(ctx context.Context, key string) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	refs, err := s.store.countCoverRefs(cleanup, "/storage/"+key)
+	if err != nil {
+		s.logger.WarnContext(ctx, "核对封面引用失败", "error", err)
+		return
+	}
+	if refs == 0 {
+		s.removeCoverQuietly(ctx, key, "回滚删除已转正封面失败")
+	}
+}
+
+// removeCoverQuietly 限时回收封面并记录异常。
 func (s *Service) removeCoverQuietly(ctx context.Context, key, msg string) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()

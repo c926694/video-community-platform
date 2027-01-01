@@ -51,19 +51,25 @@ func (s *suite) likeScenario(ctx context.Context) error {
 		return err
 	}
 	const wanted = concurrency / 2
-	// 等所有统计增减事件完成入库，避免计数中途短暂等于最终结果。
-	const statChanges = concurrency*5 + concurrency/2
-	if err := s.awaitCount(ctx, "点赞统计事件", statChanges, "SELECT COUNT(*) FROM video_stat_event WHERE video_id = ?", s.data.videoID); err != nil {
+	// 等待 Redis 聚合刷盘与 RocketMQ 消费完成后验证最终一致的点赞关系与统计计数。
+	if err := s.awaitCount(ctx, "点赞关系记录", wanted, "SELECT COUNT(*) FROM like_record WHERE biz_type = 1 AND target_id = ?", s.data.videoID); err != nil {
+		return s.assertion("4a_like_unlike", nil, err)
+	}
+	if err := s.awaitCount(ctx, "统一点赞计数", wanted, "SELECT COALESCE((SELECT like_count FROM like_stat WHERE biz_type = 1 AND target_id = ?), 0)", s.data.videoID); err != nil {
 		return s.assertion("4a_like_unlike", nil, err)
 	}
 	if err := s.awaitCount(ctx, "视频点赞数", wanted, "SELECT like_count FROM video_stat WHERE video_id = ?", s.data.videoID); err != nil {
 		return s.assertion("4a_like_unlike", nil, err)
 	}
-	if err := s.async("4a_like_sync", timing, time.Now(), statChanges); err != nil {
+	var statEvents int
+	if err := s.db.GetContext(ctx, &statEvents, "SELECT COUNT(*) FROM like_stat_event WHERE biz_type = 1 AND target_id = ?", s.data.videoID); err != nil {
+		return s.assertion("4a_like_unlike", nil, err)
+	}
+	if err := s.async("4a_like_sync", timing, time.Now(), max(statEvents, 1)); err != nil {
 		return err
 	}
-	return s.assertion("4a_like_unlike", map[string]int{"liked_users": wanted, "video_stat_like_count": wanted, "stat_events": statChanges},
-		s.expectCount(ctx, wanted, "SELECT COUNT(*) FROM video_interaction WHERE video_id = ? AND liked = 1", s.data.videoID))
+	return s.assertion("4a_like_unlike", map[string]int{"liked_users": wanted, "video_stat_like_count": wanted, "aggregated_stat_events": statEvents},
+		s.expectCount(ctx, wanted, "SELECT COUNT(*) FROM like_record WHERE biz_type = 1 AND target_id = ?", s.data.videoID))
 }
 
 func (s *suite) historyScenario(ctx context.Context) error {

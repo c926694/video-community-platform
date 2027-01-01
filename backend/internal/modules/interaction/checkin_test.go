@@ -25,3 +25,14 @@ func TestEnsureDailyCheckinMemoryHit(t *testing.T) {
 		t.Fatalf("当天重复签到为 %t、%d，错误 %v", signed, balance, err)
 	}
 }
+
+// TestDayMask 校验跨字节、月底及月初位偏移，避免把未来日期算入今天。
+func TestDayMask(t *testing.T) {
+	// 1、8、9、31 日已签到，沿用 Redis 高位在前的布局。
+	payload := []byte{0x81, 0x80, 0, 2}
+	for day, want := range map[int]uint64{1: 1, 7: 64, 8: 129, 9: 259, 31: 0x40c00001} {
+		if got := dayMask(payload, day); got != want {
+			t.Errorf("第 %d 天的位图为 %x，预期 %x", day, got, want)
+		}
+	}
+}

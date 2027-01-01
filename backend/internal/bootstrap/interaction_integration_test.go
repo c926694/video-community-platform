@@ -70,8 +70,17 @@ func TestInteractionIntegration(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		keys := []string{"rate:auth:register:" + c.ip, "interaction:{play}:buffer", "interaction:{play}:pending"}
+		keys := []string{
+			"rate:auth:register:" + c.ip, "interaction:{play}:buffer", "interaction:{play}:pending",
+			"like:{agg:1}:delta", "like:{agg:1}:delta:pending", "like:{agg:1}:delta:pending_ids",
+			"like:{agg:1}:records", "like:{agg:1}:records:pending",
+		}
 		for _, v := range videos {
+			for _, table := range []string{"like_record", "like_stat", "like_stat_event"} {
+				if _, err := app.db.ExecContext(ctx, "DELETE FROM "+table+" WHERE biz_type = 1 AND target_id = ?", v.id); err != nil {
+					t.Error(err)
+				}
+			}
 			for _, table := range []string{"interaction_stat_outbox", "video_stat_event", "watch_history", "coin_ledger",
 				"favorite_item", "video_interaction", "video_part", "video_stat"} {
 				if _, err := app.db.ExecContext(ctx, "DELETE FROM "+table+" WHERE video_id = ?", v.id); err != nil {
@@ -82,7 +91,7 @@ func TestInteractionIntegration(t *testing.T) {
 				t.Error(err)
 			}
 			cache := "video:detail:{" + v.code + "}"
-			keys = append(keys, cache, fmt.Sprintf("interaction:{play}:seen:%d:ip:%s", v.id, c.ip), fmt.Sprintf("interaction:share:%d:ip:%s", v.id, c.ip))
+			keys = append(keys, cache, fmt.Sprintf("like:count:1:%d", v.id), fmt.Sprintf("interaction:{play}:seen:%d:ip:%s", v.id, c.ip), fmt.Sprintf("interaction:share:%d:ip:%s", v.id, c.ip))
 			for _, userID := range users {
 				keys = append(keys, fmt.Sprintf("interaction:{play}:seen:%d:user:%s", v.id, userID), fmt.Sprintf("interaction:share:%d:user:%s", v.id, userID))
 			}
@@ -97,7 +106,7 @@ func TestInteractionIntegration(t *testing.T) {
 			if _, err := app.db.ExecContext(ctx, "DELETE FROM user WHERE id = ?", userID); err != nil {
 				t.Error(err)
 			}
-			keys = append(keys, "user:refresh:"+userID, "watch:{"+userID+"}:hot", "watch:{"+userID+"}:deleted")
+			keys = append(keys, "user:refresh:"+userID, "watch:{"+userID+"}:hot", "watch:{"+userID+"}:deleted", "like:user:1:"+userID)
 		}
 		if err := app.redis.Del(ctx, keys...).Err(); err != nil {
 			t.Error(err)
@@ -155,6 +164,9 @@ func TestInteractionIntegration(t *testing.T) {
 		if _, err := app.db.ExecContext(ctx, "INSERT INTO video_stat (video_id) VALUES (?)", v.id); err != nil {
 			t.Fatal(err)
 		}
+	}
+	for _, v := range videos {
+		registerFixtureVideos(t, app, v.code)
 	}
 	first, second, third := videos[0], videos[1], videos[2]
 	firstPath := videosURL + "/" + first.code

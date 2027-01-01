@@ -137,6 +137,7 @@ func TestDanmakuIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	registerFixtureVideos(t, app, bvid, pendingCode)
 	wsURL := "ws" + strings.TrimPrefix(c.url, "http") + "/ws/videos/"
 	for _, code := range []string{"BVunknown", pendingCode} {
 		_, reply, err := websocket.DefaultDialer.DialContext(ctx, wsURL+code, nil)

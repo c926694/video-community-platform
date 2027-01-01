@@ -128,6 +128,17 @@ func execute(ctx context.Context, path, output string) (err error) {
 	if err != nil {
 		return err
 	}
+	httpClient := &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{
+		MaxIdleConns: 2048, MaxIdleConnsPerHost: 2048, IdleConnTimeout: 90 * time.Second,
+	}}
+	defer httpClient.CloseIdleConnections()
+	s := &suite{db: db, redis: cache, objects: objects, bucket: cfg.MinIO.Bucket,
+		api:    httpAPI{base: "http://" + cfg.App.HTTPAddr, client: httpClient},
+		report: json.NewEncoder(writer), tokens: jwt.New(cfg.JWT)}
+	// 夹具直接写 SQL，先提交再启动 Worker，确保首次位图扫描能读到压测稿件。
+	if err := s.seed(ctx, cfg.App.NodeID); err != nil {
+		return errors.Join(fmt.Errorf("准备压测数据: %w", err), app.Close())
+	}
 	apiCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	workerDone := make(chan error, 1)
@@ -142,22 +153,12 @@ func execute(ctx context.Context, path, output string) (err error) {
 		cancel()
 		err = errors.Join(err, <-done, <-workerDone, app.Close())
 	}()
-	httpClient := &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{
-		MaxIdleConns: 2048, MaxIdleConnsPerHost: 2048, IdleConnTimeout: 90 * time.Second,
-	}}
-	defer httpClient.CloseIdleConnections()
-	s := &suite{db: db, redis: cache, objects: objects, bucket: cfg.MinIO.Bucket,
-		api:    httpAPI{base: "http://" + cfg.App.HTTPAddr, client: httpClient},
-		report: json.NewEncoder(writer), tokens: jwt.New(cfg.JWT)}
 	ctx = apiCtx
 	if err := waitFor(ctx, 15*time.Second, "API 就绪", func() (bool, error) {
 		err := s.api.call(ctx, http.MethodGet, "/healthz", "", "", nil, nil)
 		return err == nil, nil
 	}); err != nil {
 		return err
-	}
-	if err := s.seed(ctx, cfg.App.NodeID); err != nil {
-		return fmt.Errorf("准备压测数据: %w", err)
 	}
 	if err := s.report.Encode(map[string]any{
 		"event": "environment", "go": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH,

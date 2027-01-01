@@ -148,6 +148,7 @@ func (f *recommendFixture) seed(t *testing.T, nonce string) {
 		f.videos = append(f.videos, row)
 		f.exec(t, "INSERT INTO video (id,bv_id,author_id,category_id,title,duration_sec,status,published_at) VALUES (?,?,?,?,?,20,?,?)",
 			row.id, row.bvid, row.author, row.category, label, status, published)
+		registerFixtureVideos(t, f.app, row.bvid)
 		f.exec(t, "INSERT INTO video_part (id,video_id,part_index,title,duration_sec,raw_object_key,transcode_status) VALUES (?,?,1,'测试分集',20,'raw/recommend-test.mp4',2)",
 			row.partID, row.id)
 		f.exec(t, "INSERT INTO video_stat (video_id,play_count) VALUES (?,?)", row.id, plays)

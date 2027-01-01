@@ -67,12 +67,23 @@ func TestCommentIntegration(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		keys := []string{
+			"rate:auth:register:" + c.ip,
+			"like:{agg:2}:delta", "like:{agg:2}:delta:pending", "like:{agg:2}:delta:pending_ids",
+			"like:{agg:2}:records", "like:{agg:2}:records:pending",
+		}
 		for _, id := range []int64{videoID, otherID, pendingID} {
 			var comments []int64
 			if err := app.db.SelectContext(ctx, &comments, "SELECT id FROM comment WHERE video_id = ?", id); err != nil {
 				t.Error(err)
 			}
 			for _, id := range comments {
+				for _, table := range []string{"like_record", "like_stat", "like_stat_event"} {
+					if _, err := app.db.ExecContext(ctx, "DELETE FROM "+table+" WHERE biz_type = 2 AND target_id = ?", id); err != nil {
+						t.Error(err)
+					}
+				}
+				keys = append(keys, "like:count:2:"+strconv.FormatInt(id, 10))
 				if _, err := app.db.ExecContext(ctx, "DELETE FROM comment_reaction WHERE comment_id = ?", id); err != nil {
 					t.Error(err)
 				}
@@ -86,13 +97,12 @@ func TestCommentIntegration(t *testing.T) {
 				t.Error(err)
 			}
 		}
-		keys := []string{"rate:auth:register:" + c.ip}
 		for _, id := range users {
 			cleanTestCheckin(t, ctx, app, id)
 			if _, err := app.db.ExecContext(ctx, "DELETE FROM user WHERE id = ?", id); err != nil {
 				t.Error(err)
 			}
-			keys = append(keys, "user:refresh:"+id, "rate:user:comment:"+id)
+			keys = append(keys, "user:refresh:"+id, "rate:user:comment:"+id, "like:user:2:"+id)
 		}
 		for _, code := range []string{bvid, other, pending} {
 			key := "video:detail:{" + code + "}"
@@ -141,6 +151,7 @@ func TestCommentIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	registerFixtureVideos(t, app, bvid, other, pending)
 	path := videosURL + "/" + bvid + "/comments"
 	post := func(access, content string, parent int64) comment.Item {
 		t.Helper()

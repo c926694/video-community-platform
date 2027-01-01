@@ -46,7 +46,8 @@ type room struct {
 }
 
 type Hub struct {
-	mu      sync.Mutex
+	mu      sync.Mutex        // 保护成员关系、出队列关闭和待断开列表
+	closing []*websocket.Conn // 摘除后由持锁方在解锁后关闭
 	metrics *metrics.Recorder
 	rooms   map[int64]*room
 	users   map[int64]map[*peer]struct{}
@@ -73,16 +74,18 @@ func (h *Hub) Run(ctx context.Context) {
 	}
 }
 
+// Close 停止接收连接并等待读写协程退出。
 func (h *Hub) Close() {
 	h.mu.Lock()
 	h.closed = true
 	for p := range h.peers {
 		h.removeLocked(p)
 	}
-	h.mu.Unlock()
+	h.unlockAndClose()
 	h.clients.Wait()
 }
 
+// Serve 注册房间成员并管理连接的读写生命周期。
 func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, videoID, userID int64) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -122,7 +125,7 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, videoID, userID int6
 	defer func() {
 		h.mu.Lock()
 		h.removeLocked(p)
-		h.mu.Unlock()
+		h.unlockAndClose()
 		<-done
 		h.clients.Done()
 	}()
@@ -138,6 +141,7 @@ func (h *Hub) OnlineCount(videoID int64) int {
 	return 0
 }
 
+// BroadcastVideo 向房间成员非阻塞投递同一帧。
 func (h *Hub) BroadcastVideo(videoID int64, kind string, data any) error {
 	payload, err := json.Marshal(frame{kind, data})
 	if err != nil {
@@ -147,7 +151,7 @@ func (h *Hub) BroadcastVideo(videoID int64, kind string, data any) error {
 		h.metrics.DanmakuBroadcast()
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	defer h.unlockAndClose()
 	if active := h.rooms[videoID]; active != nil {
 		for p := range active.peers {
 			h.queueLocked(p, payload)
@@ -156,22 +160,24 @@ func (h *Hub) BroadcastVideo(videoID int64, kind string, data any) error {
 	return nil
 }
 
+// SendUser 向用户所有在线设备发送消息。
 func (h *Hub) SendUser(userID int64, kind string, data any) error {
 	payload, err := json.Marshal(frame{kind, data})
 	if err != nil {
 		return err
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	defer h.unlockAndClose()
 	for p := range h.users[userID] {
 		h.queueLocked(p, payload)
 	}
 	return nil
 }
 
+// broadcastCounts 合并发送在线人数变化。
 func (h *Hub) broadcastCounts() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	defer h.unlockAndClose()
 	for _, active := range h.rooms {
 		if !active.dirty {
 			continue
@@ -201,6 +207,7 @@ func (h *Hub) queueLocked(p *peer, payload []byte) {
 	}
 }
 
+// removeLocked 在锁内移除成员并关闭发送通道。
 func (h *Hub) removeLocked(p *peer) {
 	if _, exists := h.peers[p]; !exists {
 		return
@@ -222,9 +229,20 @@ func (h *Hub) removeLocked(p *peer) {
 		}
 	}
 	close(p.out)
-	p.conn.Close()
+	h.closing = append(h.closing, p.conn)
 }
 
+// unlockAndClose 移交本轮摘除的连接，避免在房间锁内等待网络关闭。
+func (h *Hub) unlockAndClose() {
+	closing := h.closing
+	h.closing = nil
+	h.mu.Unlock()
+	for _, conn := range closing {
+		conn.Close()
+	}
+}
+
+// read 读取心跳并在断开时退出。
 func (h *Hub) read(p *peer) {
 	p.conn.SetReadLimit(4096)
 	if err := p.conn.SetReadDeadline(time.Now().Add(pongWait)); err != nil {
@@ -249,7 +267,7 @@ func (h *Hub) read(p *peer) {
 		if _, ok := h.peers[p]; ok {
 			h.queueLocked(p, []byte(`{"type":"pong","data":{}}`))
 		}
-		h.mu.Unlock()
+		h.unlockAndClose()
 	}
 }
 

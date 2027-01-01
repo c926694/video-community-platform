@@ -180,6 +180,39 @@ func (s *Store) setLikeState(ctx context.Context, id int64, likes int, upLiked b
 	return s.exec(ctx, "UPDATE comment SET like_count = ?, is_up_liked = ? WHERE id = ?", likes, upLiked, id)
 }
 
+// setUPLiked 更新单条评论的 UP 主点赞标记。
+func (s *Store) setUPLiked(ctx context.Context, id int64, upLiked bool) error {
+	return s.exec(ctx, "UPDATE comment SET is_up_liked = ? WHERE id = ?", upLiked, id)
+}
+
+// applyLikeDelta 对单条评论的派生点赞数执行原子增减（下限截断为 0）。
+func (s *Store) applyLikeDelta(ctx context.Context, id, delta int64) error {
+	return s.exec(ctx, "UPDATE comment SET like_count = GREATEST(like_count + ?, 0) WHERE id = ?", delta, id)
+}
+
+// authorsByIDs 批量查询一组评论的作者用户 ID。
+func (s *Store) authorsByIDs(ctx context.Context, ids []int64) (map[int64]int64, error) {
+	result := make(map[int64]int64, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	query, args, err := sqlx.In("SELECT id, user_id FROM comment WHERE id IN (?)", ids)
+	if err != nil {
+		return nil, err
+	}
+	var rows []struct {
+		ID     int64 `db:"id"`
+		UserID int64 `db:"user_id"`
+	}
+	if err := sqlx.SelectContext(ctx, tx.Executor(ctx, s.db), &rows, s.db.Rebind(query), args...); err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		result[row.ID] = row.UserID
+	}
+	return result, nil
+}
+
 func (s *Store) clearOtherPins(ctx context.Context, videoID, id int64) error {
 	return s.exec(ctx, "UPDATE comment SET is_pinned = 0 WHERE video_id = ? AND root_id = 0 AND status = 1 AND is_pinned = 1 AND id <> ?", videoID, id)
 }

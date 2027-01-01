@@ -1,4 +1,5 @@
 import { sha256 } from 'js-sha256'
+import { ApiError } from '../api/client'
 import { putBlobToPresignedUrl, uploadApi } from '../api/upload'
 import type { UploadedPartInfo, VideoUploadCompleteResponse } from '../types/upload'
 
@@ -14,6 +15,8 @@ export type UploadPhase =
   | 'uploading'
   | 'paused'
   | 'completing'
+  | 'confirming'
+  | 'canceling'
   | 'completed'
   | 'aborted'
   | 'error'
@@ -89,6 +92,7 @@ export function computeFileSHA256(
 export class VideoMultipartUploader {
   private readonly file: File
   private readonly onProgress: (progress: VideoUploadProgress) => void
+  private phase: UploadPhase = 'idle'
   private paused = false
   private aborted = false
   private abortController: AbortController | null = null
@@ -107,7 +111,7 @@ export class VideoMultipartUploader {
   }
 
   pause(): void {
-    if (this.aborted || this.paused) {
+    if (this.phase !== 'uploading' || this.aborted || this.paused) {
       return
     }
     this.paused = true
@@ -124,17 +128,56 @@ export class VideoMultipartUploader {
   }
 
   async abort(): Promise<void> {
+    if (['completing', 'confirming', 'completed', 'canceling', 'initializing'].includes(this.phase)) {
+      throw new Error('当前无法取消，请先确认上传结果')
+    }
     this.aborted = true
     this.paused = false
     this.abortController?.abort()
     if (this.taskId) {
+      this.emit('canceling', '正在取消上传…')
       try {
         await uploadApi.abortVideoUpload(this.taskId)
-      } catch {
-        // 已完成或已过期的任务允许忽略取消错误
+      } catch (err) {
+        this.emit('confirming', '取消结果待确认，请刷新上传状态')
+        throw err
       }
     }
     this.emit('aborted', '已取消上传任务')
+  }
+
+  // 回执丢失时只查询任务，不重复发送合并请求。
+  async refresh(): Promise<VideoUploadCompleteResponse | null> {
+    if (this.phase !== 'confirming') return null
+    const task = await uploadApi.getVideoUploadTask(this.taskId)
+    if (this.phase !== 'confirming') return null
+    if (task.status === 2) {
+      this.emit('aborted', '上传已取消')
+      return null
+    }
+    if (task.status === 0) {
+      this.completedParts.clear()
+      this.uploadedBytes = 0
+      for (const part of task.uploaded_parts) {
+        this.completedParts.set(part.part_number, part.etag)
+        this.uploadedBytes += part.size ?? this.partByteLength(part.part_number)
+      }
+      this.paused = true
+      this.aborted = false
+      this.emit('paused', '任务仍在上传中，可以继续上传或取消')
+      return null
+    }
+    return this.acceptResult(task)
+  }
+
+  private acceptResult(task: VideoUploadCompleteResponse): VideoUploadCompleteResponse | null {
+    if (task.status !== 1) {
+      this.emit('confirming', task.status === 4 ? '正在确认取消结果' : '正在确认合并结果')
+      return null
+    }
+    this.uploadedBytes = this.file.size
+    this.emit('completed', '视频文件已就绪，请填写信息后点击立即投稿', 100)
+    return task
   }
 
   async start(): Promise<VideoUploadCompleteResponse | null> {
@@ -164,6 +207,10 @@ export class VideoMultipartUploader {
     this.chunkSize = init.chunk_size
     this.totalChunks = init.total_chunks
     this.resumed = init.resumed
+
+    if (init.status === 3 || init.status === 4) {
+      return this.acceptResult({ ...init, status: init.status })
+    }
 
     if (init.instant) {
       this.uploadedBytes = this.file.size
@@ -209,7 +256,11 @@ export class VideoMultipartUploader {
         return null
       }
       const batchNumbers = missing.slice(cursor, cursor + URL_BATCH_SIZE)
-      const { urls } = await uploadApi.getVideoPartUrls(this.taskId, batchNumbers)
+      const { urls } = await uploadApi.getVideoPartUrls(this.taskId, batchNumbers).catch((err) => {
+        if (signal.aborted) return { urls: [] }
+        throw err
+      })
+      if (signal.aborted) return null
       const queue = [...urls]
 
       const workers = Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
@@ -222,6 +273,7 @@ export class VideoMultipartUploader {
             return
           }
           const etag = await this.uploadSinglePart(item.part_number, item.upload_url, signal)
+          if (signal.aborted) return
           this.completedParts.set(item.part_number, etag)
           this.uploadedBytes += this.partByteLength(item.part_number)
           const elapsedSec = Math.max(0.1, (Date.now() - this.startTime) / 1000)
@@ -239,7 +291,7 @@ export class VideoMultipartUploader {
       try {
         await Promise.all(workers)
       } catch (err) {
-        if (this.paused || this.aborted) {
+        if (signal.aborted) {
           return null
         }
         throw err
@@ -257,9 +309,13 @@ export class VideoMultipartUploader {
       .sort((a, b) => a[0] - b[0])
       .map(([part_number, etag]) => ({ part_number, etag }))
 
-    const done = await uploadApi.completeVideoUpload(this.taskId, parts)
-    this.emit('completed', '视频文件已就绪，请填写信息后点击立即投稿', 100)
-    return done
+    try {
+      return this.acceptResult(await uploadApi.completeVideoUpload(this.taskId, parts))
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 20003) throw err
+      this.emit('confirming', '未收到合并确认，请刷新上传状态')
+      return null
+    }
   }
 
   private async uploadSinglePart(
@@ -301,6 +357,7 @@ export class VideoMultipartUploader {
     instant = false,
     speedBytesPerSec = 0,
   ): void {
+    this.phase = phase
     const uploadPercent =
       this.file.size > 0
         ? Math.min(100, Math.round((this.uploadedBytes / this.file.size) * 100))

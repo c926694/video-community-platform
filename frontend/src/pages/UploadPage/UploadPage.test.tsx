@@ -185,4 +185,27 @@ describe('UploadPage 封面本地预览与提交时上传', () => {
     const updateBody = JSON.parse((fetchSpy.mock.calls[updateIdx][1] as RequestInit).body as string)
     expect(updateBody.cover_url).toBe('/storage/tmp/covers/2001/888.png')
   })
+
+  it('重新打开合并中的视频时隐藏取消按钮，查询完成后才显示就绪', async () => {
+    const task = { task_id: '501', object_key: 'raw/2001/501.mp4', total_chunks: 1, chunk_size: 8,
+      uploaded_parts: [], instant: false, resumed: false }
+    const requests = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/users/me')) return jsonResponse({ code: 0, data: BASE_USER })
+      if (url.endsWith('/categories')) return jsonResponse({ code: 0, data: [] })
+      if (url.endsWith('/video/init')) return jsonResponse({ code: 0, data: { ...task, status: 3 } })
+      if (url.endsWith('/video/501')) return jsonResponse({ code: 0, data: { ...task, status: 1 } })
+      throw new Error('意外请求 ' + url)
+    })
+    render(<MemoryRouter initialEntries={['/upload']}><AuthProvider><UploadPage /></AuthProvider></MemoryRouter>)
+    fireEvent.change(await screen.findByLabelText('选择上传视频文件'), {
+      target: { files: [new File(['12345678'], 'late.mp4', { type: 'video/mp4' })] },
+    })
+    const refresh = await screen.findByRole('button', { name: '刷新上传状态' })
+    expect(screen.queryByText('取消上传')).not.toBeInTheDocument()
+    expect(screen.queryByText('视频文件已就绪')).not.toBeInTheDocument()
+    fireEvent.click(refresh)
+    expect(await screen.findByText('视频文件已就绪')).toBeInTheDocument()
+    expect(requests.mock.calls.some(([url]) => /\/(complete|abort)$/.test(String(url)))).toBe(false)
+  })
 })

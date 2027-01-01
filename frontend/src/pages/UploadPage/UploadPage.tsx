@@ -321,13 +321,13 @@ export function UploadPage() {
     setUploadedFile(null)
     setSelectedFile(file)
     const uploader = new VideoMultipartUploader(file, (next) => {
-      setProgress(next)
+      if (uploaderRef.current === uploader) setProgress(next)
     })
     uploaderRef.current = uploader
 
     try {
       const completed = await uploader.start()
-      if (completed) {
+      if (completed && uploaderRef.current === uploader) {
         const defaultTitle = stripExtension(file.name).slice(0, 128) || '未命名视频'
         setUploadedFile({
           uploadTaskId: completed.task_id,
@@ -337,6 +337,7 @@ export function UploadPage() {
         setTitle((prev) => (prev.trim() ? prev : defaultTitle))
       }
     } catch (err) {
+      if (uploaderRef.current !== uploader) return
       const msg =
         err instanceof ApiError
           ? err.message
@@ -370,9 +371,12 @@ export function UploadPage() {
   }
 
   const handleResume = async () => {
+    const uploader = uploaderRef.current
+    if (!uploader) return
     setVideoError('')
     try {
-      const completed = await uploaderRef.current?.resume()
+      const completed = progress?.phase === 'confirming' ? await uploader.refresh() : await uploader.resume()
+      if (uploader !== uploaderRef.current) return
       if (completed && selectedFile) {
         const defaultTitle = stripExtension(selectedFile.name).slice(0, 128) || '未命名视频'
         setUploadedFile({
@@ -383,12 +387,23 @@ export function UploadPage() {
         setTitle((prev) => (prev.trim() ? prev : defaultTitle))
       }
     } catch (err) {
+      if (uploaderRef.current !== uploader) return
       setVideoError(err instanceof Error ? err.message : '恢复上传失败')
+      if (progress?.phase !== 'confirming') {
+        setProgress((prev) => prev ? { ...prev, phase: 'error', message: '恢复上传失败' } : null)
+      }
     }
   }
 
   const handleAbort = async () => {
-    await uploaderRef.current?.abort()
+    const uploader = uploaderRef.current
+    try {
+      await uploader?.abort()
+    } catch (err) {
+      setVideoError(err instanceof Error ? err.message : '未能确认取消，请刷新上传状态')
+      return
+    }
+    if (uploader !== uploaderRef.current) return
     uploaderRef.current = null
     setSelectedFile(null)
     setUploadedFile(null)
@@ -782,12 +797,17 @@ export function UploadPage() {
                         继续上传
                       </button>
                     )}
-                    {progress.phase !== 'completed' && (
+                    {progress.phase === 'confirming' && (
+                      <button type="button" className="upload-primary-btn" onClick={handleResume}>
+                        刷新上传状态
+                      </button>
+                    )}
+                    {['uploading', 'paused', 'hashing'].includes(progress.phase) && (
                       <button type="button" className="upload-danger-btn" onClick={handleAbort}>
                         取消上传
                       </button>
                     )}
-                    {(progress.phase === 'completed' || progress.phase === 'error') && (
+                    {['completed', 'error', 'aborted', 'confirming'].includes(progress.phase) && (
                       <button
                         type="button"
                         className="upload-secondary-btn"

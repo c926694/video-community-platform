@@ -22,6 +22,7 @@ func RegisterRoutes(api *gin.RouterGroup, h *Handler, auth, optionalAuth, writeL
 	api.GET("/history", auth, h.history)
 	api.DELETE("/history", auth, h.deleteHistory)
 	api.DELETE("/history/:bvid", auth, h.deleteHistory)
+	api.GET("/users/me/likes", auth, h.likedVideos)
 	api.GET("/users/me/checkin", auth, h.checkinStatus)
 	api.POST("/users/me/checkin", auth, h.checkinStatus)
 }

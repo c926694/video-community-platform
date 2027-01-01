@@ -10,6 +10,7 @@ import (
 	"simple_bilibili/backend/internal/pkg/tx"
 )
 
+// insertVideo 只写稿件主表，持锁期间不调用外部服务。
 func (s *Store) insertVideo(ctx context.Context, row video) error {
 	_, err := tx.Executor(ctx, s.db).ExecContext(ctx, `INSERT INTO video
 		(id,bv_id,author_id,category_id,title,description,cover_url,cover_thumb_url,duration_sec,status,published_at,scheduled_publish_at,created_at)

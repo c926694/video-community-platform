@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"simple_bilibili/backend/internal/infra/metrics"
+	"simple_bilibili/backend/internal/modules/like"
 	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/response"
 )
@@ -39,10 +40,18 @@ func (a *App) serveWorker(ctx context.Context, listener net.Listener) (err error
 	}
 	defer func() { err = errors.Join(err, transcoder.Close()) }()
 
+	if hotIDs, err := a.Modules.Video.TopHotVideoIDs(runCtx, 500); err != nil {
+		a.logger.WarnContext(runCtx, "启动预热热点视频点赞计数失败", "error", err)
+	} else if err := a.Modules.Like.WarmupCounts(runCtx, like.BizVideo, hotIDs); err != nil {
+		a.logger.WarnContext(runCtx, "写入热点视频点赞计数预热缓存失败", "error", err)
+	}
+
 	group.Go(func() error { return a.Modules.Danmaku.RunPersistence(runCtx, a.messaging, a.metrics) })
 	group.Go(func() error { return a.Modules.Video.RunStatSync(runCtx, a.messaging) })
 	group.Go(func() error { return a.Modules.Video.RunPublication(runCtx, a.messaging) })
+	group.Go(func() error { return a.Modules.Video.RunDetailBloom(runCtx) })
 	group.Go(func() error { return a.Modules.Video.RunCacheChanges(runCtx, a.messaging) })
+	group.Go(func() error { return a.Modules.Like.Run(runCtx, a.messaging, a.metrics) })
 	group.Go(func() error { return a.Modules.Interaction.Run(runCtx, a.messaging, a.metrics) })
 	group.Go(func() error { return a.Modules.Comment.Run(runCtx) })
 	group.Go(func() error { return a.Modules.Social.Run(runCtx, a.messaging, a.metrics) })

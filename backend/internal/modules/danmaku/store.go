@@ -59,9 +59,12 @@ func (s *Store) saveDelta(ctx context.Context, id, videoID, count int64) error {
 	return err
 }
 
+const deltaBatchSize = 100
+
+// pendingDeltas 按事件编号分批读取未发送的统计。
 func (s *Store) pendingDeltas(ctx context.Context) ([]mq.VideoStatDelta, error) {
 	var rows []mq.VideoStatDelta
-	err := s.db.SelectContext(ctx, &rows, "SELECT id, video_id, danmaku_delta FROM danmaku_stat_outbox ORDER BY id LIMIT 100")
+	err := s.db.SelectContext(ctx, &rows, "SELECT id, video_id, danmaku_delta FROM danmaku_stat_outbox ORDER BY id LIMIT ?", deltaBatchSize)
 	return rows, err
 }
 

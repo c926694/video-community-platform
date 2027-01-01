@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"time"
 
 	"simple_bilibili/backend/internal/infra/outbox"
 	"simple_bilibili/backend/internal/infra/rocketmq"
+	"simple_bilibili/backend/internal/modules/like"
 	"simple_bilibili/backend/internal/modules/user"
 	"simple_bilibili/backend/internal/modules/video"
 	"simple_bilibili/backend/internal/mq"
@@ -18,6 +18,7 @@ import (
 type Service struct {
 	users         *user.Service
 	videos        *video.Service
+	likes         *like.Service
 	store         *Store
 	publisher     *rocketmq.Producer
 	outbox        *outbox.Store
@@ -28,8 +29,8 @@ type Service struct {
 	dailyCheckins dailyCheckins
 }
 
-func NewService(users *user.Service, videos *video.Service, store *Store, publisher *rocketmq.Producer, behavior *mq.BehaviorPublisher, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
-	return &Service{users: users, videos: videos, store: store, publisher: publisher, behavior: behavior, ids: ids, logger: logger, wake: make(chan struct{}, 1), outbox: socialOutbox}
+func NewService(users *user.Service, videos *video.Service, likes *like.Service, store *Store, publisher *rocketmq.Producer, behavior *mq.BehaviorPublisher, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
+	return &Service{users: users, videos: videos, likes: likes, store: store, publisher: publisher, behavior: behavior, ids: ids, logger: logger, wake: make(chan struct{}, 1), outbox: socialOutbox}
 }
 
 func (s *Service) writeInteraction(ctx context.Context, run func(context.Context) error) error {
@@ -60,6 +61,10 @@ func (s *Service) State(ctx context.Context, userID int64, bvid string) (stateRe
 	if err != nil {
 		return stateResponse{}, err
 	}
+	liked, err := s.likes.IsLiked(ctx, like.BizVideo, userID, video.ID)
+	if err != nil {
+		return stateResponse{}, err
+	}
 	row, err := s.store.interaction(ctx, userID, video.ID)
 	if err != nil {
 		return stateResponse{}, err
@@ -77,38 +82,49 @@ func (s *Service) State(ctx context.Context, userID int64, bvid string) (stateRe
 	if err != nil {
 		return stateResponse{}, err
 	}
-	return stateResponse{Liked: row.Liked, CoinCount: row.CoinCount, Favorited: len(folders) > 0, FolderIDs: stringIDs(folders), Balance: balance, Progress: progress}, nil
+	return stateResponse{Liked: liked, CoinCount: row.CoinCount, Favorited: len(folders) > 0, FolderIDs: stringIDs(folders), Balance: balance, Progress: progress}, nil
 }
 
+// Like 委托统一点赞模块执行视频点赞或取消点赞，不在接口热路径同步写库。
 func (s *Service) Like(ctx context.Context, userID int64, bvid string, wanted bool) (likeResponse, error) {
-	video, err := s.videos.PublishedVideo(ctx, bvid)
+	published, err := s.videos.PublishedVideo(ctx, bvid)
 	if err != nil {
 		return likeResponse{}, err
 	}
-	result := likeResponse{Liked: wanted}
-	err = s.writeInteraction(ctx, func(ctx context.Context) error {
-		// 根据数据库实际变更决定是否增加统计和发送通知。
-		changed, err := s.store.setLike(ctx, s.ids.Next(), userID, video.ID, wanted)
-		if err != nil {
-			return err
-		}
-		if !changed {
-			return nil
-		}
-		result.Delta = -1
-		if wanted {
-			result.Delta = 1
-			// 通知与首次添加的点赞一起提交。
-			if err := s.enqueueVideoLike(ctx, userID, video); err != nil {
-				return err
-			}
-		}
-		return s.delta(ctx, video.ID, result.Delta, 0, 0, 0)
-	})
-	if err == nil && result.Delta == 1 {
-		s.behavior.Report(ctx, userID, video.ID, mq.BehaviorLike)
+	res, err := s.likes.Toggle(ctx, like.BizVideo, userID, published.ID, wanted)
+	if err != nil {
+		return likeResponse{}, err
 	}
-	return result, err
+	if res.Delta == 1 {
+		s.behavior.Report(ctx, userID, published.ID, mq.BehaviorLike)
+	}
+	return likeResponse{Liked: res.Liked, Delta: res.Delta}, nil
+}
+
+// LikedVideos 按最近点赞时间倒序分页返回当前用户赞过的已发布视频列表。
+func (s *Service) LikedVideos(ctx context.Context, userID int64, p page) (likedVideosPage, error) {
+	// 1. 从统一点赞模块读取当前页按点赞时间倒序排列的视频 ID 列表。
+	targetPage, err := s.likes.ListLikedTargets(ctx, like.BizVideo, userID, p.Page, p.PageSize)
+	if err != nil {
+		return likedVideosPage{}, err
+	}
+	// 2. 批量组装可见视频摘要并严格保持点赞倒序。
+	summaries, err := s.videos.SummariesByIDs(ctx, targetPage.TargetIDs)
+	if err != nil {
+		return likedVideosPage{}, err
+	}
+	items := make([]video.Summary, 0, len(targetPage.TargetIDs))
+	for _, id := range targetPage.TargetIDs {
+		if item, ok := summaries[id]; ok {
+			items = append(items, item)
+		}
+	}
+	return likedVideosPage{
+		Items:   items,
+		Total:   targetPage.Total,
+		HasMore: targetPage.HasMore,
+		page:    p,
+	}, nil
 }
 
 func (s *Service) Coin(ctx context.Context, userID int64, bvid string, count int, request string) (coinResponse, error) {
@@ -175,76 +191,66 @@ func (s *Service) debit(ctx context.Context, userID, videoID int64, count int, r
 	return balance, nil
 }
 
+// Triple 作为编排层，在事务内完成投币与收藏、在事务外调用统一点赞模块，允许部分成功。
 func (s *Service) Triple(ctx context.Context, userID int64, bvid, request string) (tripleResponse, error) {
-	video, err := s.videos.PublishedVideo(ctx, bvid)
+	published, err := s.videos.PublishedVideo(ctx, bvid)
 	if err != nil {
 		return tripleResponse{}, err
 	}
-	result := tripleResponse{Liked: true, Favorited: true}
+	result := tripleResponse{Favorited: true}
+	// 1. 在 MySQL 事务内完成强一致的投币扣款与收藏夹写入。
 	err = s.writeInteraction(ctx, func(ctx context.Context) error {
-		if video.AuthorID != userID {
+		if published.AuthorID != userID {
 			// 三连有资格扣款时，沿用投币的账户与互动记录写入顺序。
 			if err := s.users.LockForUpdate(ctx, userID); err != nil {
 				return err
 			}
 		}
-		changed, err := s.store.setLike(ctx, s.ids.Next(), userID, video.ID, true)
+		row, err := s.store.interaction(ctx, userID, published.ID)
 		if err != nil {
 			return err
-		}
-		row, err := s.store.interaction(ctx, userID, video.ID)
-		if err != nil {
-			return err
-		}
-		if changed {
-			result.LikeDelta = 1
 		}
 		// 已收藏的视频保留其收藏夹，首次收藏才使用默认夹。
-		folders, err := s.favoriteForTriple(ctx, userID, video.ID)
+		folders, err := s.favoriteForTriple(ctx, userID, published.ID)
 		if err != nil {
 			return err
 		}
 		result.FolderIDs, result.FavoriteDelta = folders.FolderIDs, folders.Delta
 		// 自己的视频和余额不足只跳过投币，赞与藏仍提交。
-		if err := s.coinForTriple(ctx, userID, video, request, &row, &result); err != nil {
+		if err := s.coinForTriple(ctx, userID, published, request, &row, &result); err != nil {
 			return err
 		}
 		if result.AddedCoins > 0 {
-			if err := s.store.saveCoinCount(ctx, s.ids.Next(), userID, video.ID, result.CoinCount); err != nil {
+			if err := s.store.saveCoinCount(ctx, s.ids.Next(), userID, published.ID, result.CoinCount); err != nil {
 				return err
 			}
 		}
-		if result.LikeDelta > 0 {
-			// 三连补赞与单独点赞共用通知规则。
-			if err := s.enqueueVideoLike(ctx, userID, video); err != nil {
-				return err
-			}
-		}
-		return s.delta(ctx, video.ID, result.LikeDelta, result.AddedCoins, result.FavoriteDelta, 0)
+		return s.delta(ctx, published.ID, 0, result.AddedCoins, result.FavoriteDelta, 0)
 	})
-	if err == nil {
-		if result.LikeDelta > 0 {
-			s.behavior.Report(ctx, userID, video.ID, mq.BehaviorLike)
-		}
-		if result.FavoriteDelta > 0 {
-			s.behavior.Report(ctx, userID, video.ID, mq.BehaviorFavorite)
-		}
-		if result.AddedCoins > 0 {
-			s.behavior.Report(ctx, userID, video.ID, mq.BehaviorCoin)
-		}
+	if err != nil {
+		return result, err
 	}
-	return result, err
-}
 
-func (s *Service) enqueueVideoLike(ctx context.Context, sender int64, target video.PublishedVideo) error {
-	if sender == target.AuthorID {
-		return nil
+	// 2. 在事务外调用统一点赞模块完成补赞，避免异步点赞与同步扣币争抢同一行锁。
+	likeRes, likeErr := s.likes.Toggle(ctx, like.BizVideo, userID, published.ID, true)
+	if likeErr != nil {
+		s.logger.WarnContext(ctx, "一键三连中点赞子步骤失败，保留已完成的投币与收藏", "user_id", userID, "video_id", published.ID, "error", likeErr)
+	} else {
+		result.Liked = likeRes.Liked
+		result.LikeDelta = likeRes.Delta
 	}
-	event := mq.NotificationEvent{
-		ID: s.ids.Next(), ReceiverID: target.AuthorID, SenderID: sender,
-		NotifyType: 2, TargetType: 1, TargetID: &target.ID, Content: "赞了你的视频", CreatedAt: time.Now().UTC(),
+
+	// 3. 上报本次实际发生的推荐行为事件。
+	if result.LikeDelta > 0 {
+		s.behavior.Report(ctx, userID, published.ID, mq.BehaviorLike)
 	}
-	return s.outbox.Enqueue(ctx, event.ID, mq.NotificationTopic, event)
+	if result.FavoriteDelta > 0 {
+		s.behavior.Report(ctx, userID, published.ID, mq.BehaviorFavorite)
+	}
+	if result.AddedCoins > 0 {
+		s.behavior.Report(ctx, userID, published.ID, mq.BehaviorCoin)
+	}
+	return result, nil
 }
 
 func (s *Service) coinForTriple(ctx context.Context, userID int64, published video.PublishedVideo, request string, row *interactionRow, result *tripleResponse) error {

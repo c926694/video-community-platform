@@ -38,6 +38,16 @@ func (h *Handler) like(wanted bool) gin.HandlerFunc {
 	}
 }
 
+// likedVideos 处理当前用户“我赞过的视频”分页查询请求。
+func (h *Handler) likedVideos(c *gin.Context) {
+	p, ok := parsePage(c)
+	if !ok {
+		return
+	}
+	result, err := h.service.LikedVideos(c.Request.Context(), identity(c), p)
+	h.respond(c, result, err)
+}
+
 type coinInput struct {
 	Count     int    `json:"count" binding:"oneof=1 2"`
 	RequestID string `json:"request_id" binding:"required,max=64"`

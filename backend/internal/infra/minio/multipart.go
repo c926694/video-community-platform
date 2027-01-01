@@ -15,6 +15,7 @@ import (
 
 var (
 	ErrObjectNotFound = errors.New("对象不存在")
+	ErrInvalidParts   = errors.New("对象存储拒绝了分片清单")
 	ErrUploadNotFound = errors.New("分片上传会话不存在")
 )
 
@@ -111,6 +112,8 @@ func storageError(err error) error {
 	switch minio.ToErrorResponse(err).Code {
 	case "NoSuchKey", "NotFound":
 		return fmt.Errorf("%w: %v", ErrObjectNotFound, err)
+	case "InvalidPart", "InvalidPartOrder", "EntityTooSmall":
+		return fmt.Errorf("%w: %v", ErrInvalidParts, err)
 	case "NoSuchUpload":
 		return fmt.Errorf("%w: %v", ErrUploadNotFound, err)
 	}

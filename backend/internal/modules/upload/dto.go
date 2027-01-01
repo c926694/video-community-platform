@@ -25,6 +25,7 @@ type videoInput struct {
 }
 
 type initResponse struct {
+	Status        int                  `json:"status"` // 已合并、可续传或正在核实结果
 	TaskID        int64                `json:"task_id,string"`
 	Instant       bool                 `json:"instant"`
 	Resumed       bool                 `json:"resumed"`

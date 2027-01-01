@@ -99,4 +99,46 @@ describe('VideoMultipartUploader 分片直传、断点续传与秒传', () => {
       { part_number: 2, etag: 'etag-p2' },
     ])
   })
+
+  it('合并回执丢失后只查询原任务，确认完成前不能取消或投稿', async () => {
+    const task = {
+      task_id: '3003', object_key: 'raw/1/3003.mp4', chunk_size: 8, total_chunks: 1,
+      instant: false, resumed: true, uploaded_parts: [{ part_number: 1, etag: 'e', size: 8 }],
+    }
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse({ code: 0, data: task }))
+      .mockRejectedValueOnce(new Error('合并请求超时'))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, data: { ...task, status: 3 } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, data: { ...task, status: 1 } }))
+    const events: VideoUploadProgress[] = []
+    const uploader = new VideoMultipartUploader(new File(['12345678'], 'late.mp4'), p => events.push(p))
+    expect(await uploader.start()).toBeNull()
+    await expect(uploader.abort()).rejects.toThrow('无法取消')
+    expect(await uploader.refresh()).toBeNull()
+    expect(events.some(p => p.phase === 'completed')).toBe(false)
+    expect(await uploader.refresh()).toMatchObject({ task_id: '3003', status: 1 })
+    expect(request.mock.calls.map(([url]) => String(url).split('/').pop())).toEqual(['init', 'complete', '3003', '3003'])
+  })
+
+  it('取消请求失败时保留任务，只有服务端核实后才显示取消成功', async () => {
+    const task = {
+      task_id: '3004', object_key: 'raw/1/3004.mp4', chunk_size: 8, total_chunks: 1,
+      instant: false, resumed: false, uploaded_parts: [],
+    }
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse({ code: 0, data: task }))
+      .mockResolvedValueOnce(jsonResponse({ code: 20002, msg: '任务状态已改变' }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, data: { ...task, status: 2 } }))
+    const events: VideoUploadProgress[] = []
+    const uploader = new VideoMultipartUploader(new File(['12345678'], 'cancel.mp4'), p => {
+      events.push(p)
+      if (p.phase === 'uploading') uploader.pause()
+    })
+    await uploader.start()
+    await expect(uploader.abort()).rejects.toThrow('任务状态已改变')
+    expect(events.at(-1)).toMatchObject({ taskId: '3004', phase: 'confirming' })
+    expect(events.some(p => p.phase === 'aborted')).toBe(false)
+    await uploader.refresh()
+    expect(events.at(-1)?.phase).toBe('aborted')
+  })
 })

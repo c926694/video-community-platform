@@ -60,6 +60,10 @@ func NewProducer(ctx context.Context, cfg config.RocketMQ, groupName string, opt
 		producer.WithInstanceName("producer-"+rand.Text()),
 		producer.WithSendMsgTimeout(settings.sendTimeout),
 		producer.WithRetry(settings.retries),
+		producer.WithQueueSelector(&shardingQueueSelector{
+			hash:       producer.NewHashQueueSelector(),
+			roundRobin: producer.NewRoundRobinQueueSelector(),
+		}),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("初始化 RocketMQ 生产者: %w", err)
@@ -70,12 +74,28 @@ func NewProducer(ctx context.Context, cfg config.RocketMQ, groupName string, opt
 	return &Producer{client: client}, nil
 }
 
+type shardingQueueSelector struct {
+	// 带分片键时按哈希路由到固定队列，保证同分片键有序。
+	hash producer.QueueSelector
+	// 未设置分片键时按轮询分发。
+	roundRobin producer.QueueSelector
+}
+
+// Select 根据消息是否携带分片键选择固定队列或轮询队列。
+func (s *shardingQueueSelector) Select(msg *primitive.Message, mqs []*primitive.MessageQueue, lastBrokerName string) *primitive.MessageQueue {
+	if msg.GetShardingKey() != "" {
+		return s.hash.Select(msg, mqs, lastBrokerName)
+	}
+	return s.roundRobin.Select(msg, mqs, lastBrokerName)
+}
+
 type sendSettings struct {
-	tag        string
-	keys       []string
-	delay      *time.Duration
-	deliverAt  *time.Time
-	properties map[string]string
+	tag         string
+	keys        []string
+	shardingKey string
+	delay       *time.Duration
+	deliverAt   *time.Time
+	properties  map[string]string
 }
 
 type SendOption func(*sendSettings)
@@ -86,6 +106,11 @@ func WithTag(tag string) SendOption {
 
 func WithKeys(keys ...string) SendOption {
 	return func(settings *sendSettings) { settings.keys = keys }
+}
+
+// WithShardingKey 设置顺序消息路由分片键，相同分片键路由至同一队列。
+func WithShardingKey(key string) SendOption {
+	return func(settings *sendSettings) { settings.shardingKey = key }
 }
 
 func WithDelay(delay time.Duration) SendOption {
@@ -206,6 +231,9 @@ func (s sendSettings) message(ctx context.Context, topic string, payload any) (*
 		msg.WithProperty(key, value)
 	}
 	msg.WithTag(s.tag).WithKeys(s.keys)
+	if s.shardingKey != "" {
+		msg.WithShardingKey(s.shardingKey)
+	}
 	if traceID := TraceIDFromContext(ctx); traceID != "" {
 		msg.WithProperty(TraceIDProperty, traceID)
 	}

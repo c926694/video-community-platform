@@ -27,7 +27,11 @@ export interface VideoUploadInitRequest {
   content_type: string
 }
 
+// 0 上传中、1 已完成、2 已取消、3 合并待确认、4 取消待确认。
+export type UploadStatus = 0 | 1 | 2 | 3 | 4
+
 export interface VideoUploadInitResponse {
+  status?: UploadStatus
   task_id: string
   instant: boolean
   resumed: boolean
@@ -50,7 +54,7 @@ export interface VideoPartURLsResponse {
 export interface VideoUploadCompleteResponse {
   task_id: string
   object_key: string
-  status: number
+  status: UploadStatus
 }
 
 export interface VideoUploadTaskDetail {
@@ -60,6 +64,6 @@ export interface VideoUploadTaskDetail {
   chunk_size: number
   total_chunks: number
   object_key: string
-  status: number
+  status: UploadStatus
   uploaded_parts: UploadedPartInfo[]
 }

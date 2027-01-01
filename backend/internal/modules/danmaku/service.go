@@ -9,7 +9,6 @@ import (
 	"math/rand/v2"
 	"sort"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -31,11 +30,12 @@ type Service struct {
 	ids          *snowflake.Generator
 	logger       *slog.Logger
 	segmentLoads singleflight.Group
-	flushMu      sync.Mutex
+	wake         chan struct{} // 合并统计投递通知，事件保存在待发表
 }
 
+// NewService 装配弹幕服务及统计投递通知通道。
 func NewService(videos *video.Service, store *Store, hub *ws.Hub, publisher *rocketmq.Producer, ids *snowflake.Generator, logger *slog.Logger) *Service {
-	return &Service{videos: videos, store: store, hub: hub, publisher: publisher, ids: ids, logger: logger}
+	return &Service{wake: make(chan struct{}, 1), videos: videos, store: store, hub: hub, publisher: publisher, ids: ids, logger: logger}
 }
 
 func (s *Service) Send(ctx context.Context, userID int64, bvid string, input sendInput) (Message, error) {

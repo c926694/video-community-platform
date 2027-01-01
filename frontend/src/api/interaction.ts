@@ -6,6 +6,7 @@ import type {
   CountedResponse,
   FavoriteFolder,
   FavoriteFolderVideosResponse,
+  LikedVideosPage,
   LikeResponse,
   TripleResponse,
   UpdateVideoFavoritesResponse,
@@ -50,6 +51,15 @@ export const interactionApi = {
   unlikeVideo(bvid: string): Promise<LikeResponse> {
     return apiRequest<LikeResponse>(`/api/v1/videos/${encodeURIComponent(bvid)}/like`, {
       method: 'DELETE',
+      auth: true,
+    })
+  },
+
+  listLikedVideos(
+    params: { page?: number; page_size?: number } = {},
+  ): Promise<LikedVideosPage> {
+    return apiRequest<LikedVideosPage>(`/api/v1/users/me/likes${buildQuery(params)}`, {
+      method: 'GET',
       auth: true,
     })
   },

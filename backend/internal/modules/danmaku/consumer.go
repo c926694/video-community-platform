@@ -16,6 +16,7 @@ import (
 	"simple_bilibili/backend/internal/mq"
 )
 
+// RunPersistence 分离批量落库和统计投递，避免投递阻塞消费确认。
 func (s *Service) RunPersistence(ctx context.Context, cfg config.RocketMQ, recorder *metrics.Recorder) error {
 	client, err := rocketmq.NewPullConsumer(ctx, cfg, mq.DanmakuPersistConsumerGroup,
 		rocketmq.WithPullConsumeFromWhere(rocketmq.ConsumeFromFirstOffset), rocketmq.WithPullMetrics(recorder))
@@ -39,6 +40,7 @@ func (s *Service) RunPersistence(ctx context.Context, cfg config.RocketMQ, recor
 			case <-ctx.Done():
 				return nil
 			case <-ticker.C:
+			case <-s.wake:
 			}
 		}
 		return nil
@@ -46,6 +48,7 @@ func (s *Service) RunPersistence(ctx context.Context, cfg config.RocketMQ, recor
 	return group.Wait()
 }
 
+// persistBatch 在同一事务内持久化弹幕及统计增量。
 func (s *Service) persistBatch(ctx context.Context, batch []rocketmq.Message) error {
 	groups := make(map[int64][]Message)
 	for _, msg := range batch {
@@ -81,13 +84,21 @@ func (s *Service) persistBatch(ctx context.Context, batch []rocketmq.Message) er
 	if err != nil {
 		return err
 	}
-	// 同一事务已保存待投递记录，消息重放时不会重新生成相同增量。
-	return s.flushDeltas(ctx)
+	// 事务提交后只唤醒投递协程，崩溃后定时扫描可恢复。
+	s.wakeDelivery()
+	return nil
 }
 
+// wakeDelivery 合并通知，待发表中的增量不会合并或丢失。
+func (s *Service) wakeDelivery() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// flushDeltas 由单个投递协程调用，发送成功后才删除待发记录。
 func (s *Service) flushDeltas(ctx context.Context) error {
-	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
 	events, err := s.store.pendingDeltas(ctx)
 	if err != nil {
 		return err
@@ -100,6 +111,9 @@ func (s *Service) flushDeltas(ctx context.Context) error {
 		if err := s.store.removeDelta(ctx, event.EventID); err != nil {
 			return err
 		}
+	}
+	if len(events) == deltaBatchSize {
+		s.wakeDelivery()
 	}
 	return nil
 }

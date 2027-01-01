@@ -61,6 +61,14 @@ export interface FavoriteFolderVideosResponse {
   page_size: number
 }
 
+export interface LikedVideosPage {
+  items: VideoSummary[]
+  total: number
+  has_more: boolean
+  page: number
+  page_size: number
+}
+
 export interface UpdateVideoFavoritesResponse {
   favorited: boolean
   favorite_folder_ids: string[]
