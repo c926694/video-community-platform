@@ -61,7 +61,7 @@ func (s *Service) SetHooks(hooks DownstreamHooks) {
 
 // Toggle 执行单目标点赞或取消点赞，原子更新 Redis 状态、实时计数与聚合缓冲。
 func (s *Service) Toggle(ctx context.Context, bizType uint8, userID, targetID int64, wanted bool) (ToggleResult, error) {
-	// 1. 确保当前用户的该业务点赞 ZSet 已在 Redis 中加载（单用户私有缓存直接查库回填，不加 singleflight）。
+	// 1. 确保当前用户的该业务点赞 ZSet 已在 Redis 中加载，未命中时查库回填。
 	loaded, _, err := s.store.UserCacheMode(ctx, bizType, userID)
 	if err != nil {
 		return ToggleResult{}, err

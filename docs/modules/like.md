@@ -48,7 +48,7 @@ flowchart TD
     FE --> ReadState & ReadCount & WriteLike
 
     ReadState -->|"先查 ZSet；未命中直查 MySQL 回填"| RUser
-    RUser -. "冷启动/过期直查 MySQL（不加 singleflight）" .-> Trec
+    RUser -. "冷启动/过期查 MySQL 回填" .-> Trec
 
     ReadCount -->|"先查 String；未命中 singleflight 回源"| RCount
     RCount -. "singleflight 回源（防热点视频击穿）" .-> Tstat
@@ -65,7 +65,7 @@ flowchart TD
 
 ## 三、数据库表结构设计
 
-点赞域完全独立，采用 **只存有效点赞（无则插、有则删）+ 独立计数真源 + 批次幂等表** 三张表（均无物理外键、无 `JOIN`、无 `seq` 冗余字段）：
+点赞域完全独立，采用 **只存有效点赞（无则插、有则删）+ 独立计数真源 + 批次幂等表** 三张表（均无物理外键、无 `JOIN`）：
 
 ### 1. `like_record`（统一点赞关系表）
 - 字段：`id`（Snowflake 主键）、`biz_type`、`target_id`、`user_id`、`created_at`（`DATETIME(3)`）
@@ -89,7 +89,7 @@ flowchart TD
 
 | Key | 数据类型 | 结构、TTL 与容错策略 |
 | --- | --- | --- |
-| `like:user:{biz}:{uid}` | `ZSet` | `Member = target_id`，`Score = 点赞毫秒时间戳`（用于按最近点赞倒序分页）。上限 **1,000 条**防大 Key；TTL `24h + 0~10m` 随机抖动。内置 `score = 0` 双哨兵：`"-1"` 表示全量已加载（含空用户防穿透），`"-2"` 表示超过 1,000 条已截断。**单用户私有缓存不存在高并发击穿，未命中直接查 MySQL 回填，不加 `singleflight`** |
+| `like:user:{biz}:{uid}` | `ZSet` | `Member = target_id`，`Score = 点赞毫秒时间戳`（用于按最近点赞倒序分页）。上限 **1,000 条**防大 Key；TTL `24h + 0~10m` 随机抖动。内置 `score = 0` 双哨兵：`"-1"` 表示全量已加载（含空用户防穿透），`"-2"` 表示超过 1,000 条已截断；未命中直接查 MySQL 回填 |
 | `like:count:{biz}:{target_id}` | `String` | 存储目标实时总赞数，TTL `1h + 0~10m` 随机抖动。全站共享热点，回源走 **`singleflight`**（读取 `like_stat` 并叠加 Redis 缓冲及在途 `pending` 中的未刷盘增量）。写入 Lua 仅当 `EXISTS == 1` 时才 `INCRBY`，避免把冷启动未加载的热点覆盖成 `1` |
 | `like:{agg:biz}:delta` / `:pending` / `:pending_batch` | `Hash` / `String` | `Field = target_id`，`Value = 窗口净增量(±)`。`HINCRBY` 累加 3 秒内的 `+1/-1`；Worker 用 Lua 原子 `RENAME` 摘取到 `:pending` 并固化 `:pending_batch` 批次 ID，确保崩溃重发时幂等事件 ID 不变 |
 | `like:{agg:biz}:records` / `:pending` | `Hash` | `Field = "{uid}:{target_id}"`，`Value = "1:{unix_ms}"`（新增）或 `"0:{unix_ms}"`（取消）。窗口内同一用户反复点赞/取消原地覆盖成最终态，Worker 用 Lua 原子 `RENAME` 摘取 |
