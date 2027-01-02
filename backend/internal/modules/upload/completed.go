@@ -3,7 +3,7 @@ package upload
 import (
 	"context"
 
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type CompletedTask struct {
@@ -24,16 +24,16 @@ func (s *Service) GetCompletedTasks(ctx context.Context, userID int64, ids []int
 	}
 	for _, row := range rows {
 		if row.UserID != userID {
-			return nil, errcode.Forbidden
+			return nil, httptransport.ErrForbidden
 		}
 		if row.Status != statusCompleted {
-			return nil, errcode.InvalidUploadState
+			return nil, httptransport.ErrInvalidUploadState
 		}
 		result[row.ID] = CompletedTask{row.ObjectKey, row.FileName, row.FileSize, row.FileHash}
 	}
 	for _, id := range ids {
 		if _, ok := result[id]; !ok {
-			return nil, errcode.UploadNotFound
+			return nil, httptransport.ErrUploadNotFound
 		}
 	}
 	return result, nil

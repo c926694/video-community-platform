@@ -5,14 +5,13 @@ import (
 	"errors"
 	"log/slog"
 
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/infra/outbox"
-	"simple_bilibili/backend/internal/infra/rocketmq"
 	"simple_bilibili/backend/internal/modules/like"
 	"simple_bilibili/backend/internal/modules/user"
 	"simple_bilibili/backend/internal/modules/video"
-	"simple_bilibili/backend/internal/mq"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/snowflake"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type Service struct {
@@ -20,7 +19,7 @@ type Service struct {
 	videos        *video.Service
 	likes         *like.Service
 	store         *Store
-	publisher     *rocketmq.Producer
+	publisher     *mq.Producer
 	outbox        *outbox.Store
 	behavior      *mq.BehaviorPublisher
 	ids           *snowflake.Generator
@@ -29,7 +28,7 @@ type Service struct {
 	dailyCheckins dailyCheckins
 }
 
-func NewService(users *user.Service, videos *video.Service, likes *like.Service, store *Store, publisher *rocketmq.Producer, behavior *mq.BehaviorPublisher, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
+func NewService(users *user.Service, videos *video.Service, likes *like.Service, store *Store, publisher *mq.Producer, behavior *mq.BehaviorPublisher, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
 	return &Service{users: users, videos: videos, likes: likes, store: store, publisher: publisher, behavior: behavior, ids: ids, logger: logger, wake: make(chan struct{}, 1), outbox: socialOutbox}
 }
 
@@ -133,7 +132,7 @@ func (s *Service) Coin(ctx context.Context, userID int64, bvid string, count int
 		return coinResponse{}, err
 	}
 	if video.AuthorID == userID {
-		return coinResponse{}, errcode.CannotCoinOwnVideo
+		return coinResponse{}, httptransport.ErrCannotCoinOwnVideo
 	}
 	var result coinResponse
 	var debited bool
@@ -152,13 +151,13 @@ func (s *Service) Coin(ctx context.Context, userID int64, bvid string, count int
 		}
 		if exists {
 			if ledger.VideoID != video.ID || ledger.CoinCount != count {
-				return errcode.InvalidParams
+				return httptransport.ErrInvalidParams
 			}
 			result = coinResponse{row.CoinCount, ledger.CoinCount, ledger.BalanceAfter}
 			return nil
 		}
 		if row.CoinCount+count > 2 {
-			return errcode.CoinLimitReached
+			return httptransport.ErrCoinLimitReached
 		}
 		// 同一事务完成扣币、流水和统计待投递记录。
 		result.Balance, err = s.debit(ctx, userID, video.ID, count, request)
@@ -259,7 +258,7 @@ func (s *Service) coinForTriple(ctx context.Context, userID int64, published vid
 		return err
 	}
 	if exists && ledger.VideoID != published.ID {
-		return errcode.InvalidParams
+		return httptransport.ErrInvalidParams
 	}
 	need := 2 - row.CoinCount
 	result.CoinCount = row.CoinCount
@@ -273,7 +272,7 @@ func (s *Service) coinForTriple(ctx context.Context, userID int64, published vid
 		return err
 	}
 	result.Balance, err = s.debit(ctx, userID, published.ID, need, request)
-	if errors.Is(err, errcode.InsufficientCoins) {
+	if errors.Is(err, httptransport.ErrInsufficientCoins) {
 		result.CoinSkippedReason = "insufficient_coins"
 		return nil
 	}

@@ -1,7 +1,6 @@
 package comment
 
 import (
-	"errors"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -10,9 +9,8 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"simple_bilibili/backend/internal/infra/sensitive"
-	"simple_bilibili/backend/internal/middleware"
-	"simple_bilibili/backend/internal/pkg/errcode"
-	"simple_bilibili/backend/internal/pkg/response"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 type Handler struct {
@@ -33,7 +31,7 @@ func (h *Handler) list(c *gin.Context) {
 	}
 	sort := c.DefaultQuery("sort", "hot")
 	if sort != "hot" && sort != "latest" {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	data, err := h.service.List(c.Request.Context(), c.Param("bvid"), viewer(c), sort == "hot", p)
@@ -59,12 +57,12 @@ func (h *Handler) create(c *gin.Context) {
 		ParentID string `json:"parent_id"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	content := strings.TrimSpace(input.Content)
 	if content == "" || utf8.RuneCountInString(content) > 1000 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	var parentID int64
@@ -72,7 +70,7 @@ func (h *Handler) create(c *gin.Context) {
 		var err error
 		parentID, err = strconv.ParseInt(input.ParentID, 10, 64)
 		if err != nil || parentID <= 0 {
-			response.Fail(c, errcode.InvalidParams, "")
+			httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 			return
 		}
 	}
@@ -98,7 +96,7 @@ func (h *Handler) react(c *gin.Context) {
 		Type *uint8 `json:"type"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil || input.Type == nil || *input.Type > 2 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	data, err := h.service.React(c.Request.Context(), id, viewer(c), *input.Type)
@@ -119,7 +117,7 @@ func (h *Handler) pin(wanted bool) gin.HandlerFunc {
 func commentID(c *gin.Context) (int64, bool) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return 0, false
 	}
 	return id, true
@@ -129,7 +127,7 @@ func readPage(c *gin.Context, defaultSize string) (pagination, bool) {
 	page, err := strconv.ParseInt(c.DefaultQuery("page", "1"), 10, 32)
 	size, sizeErr := strconv.ParseInt(c.DefaultQuery("page_size", defaultSize), 10, 32)
 	if err != nil || sizeErr != nil || page < 1 || size < 1 || size > 50 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return pagination{}, false
 	}
 	return pagination{Page: int(page), PageSize: int(size)}, true
@@ -137,14 +135,8 @@ func readPage(c *gin.Context, defaultSize string) (pagination, bool) {
 
 func (h *Handler) respond(c *gin.Context, data any, err error) {
 	if err == nil {
-		response.OK(c, data)
+		httptransport.OK(c, data)
 		return
 	}
-	var code errcode.Code
-	if errors.As(err, &code) {
-		response.Fail(c, code, "")
-		return
-	}
-	h.logger.ErrorContext(c.Request.Context(), "处理视频评论", "path", c.FullPath(), "error", err)
-	response.Fail(c, errcode.InternalError, "")
+	httptransport.ErrorWithLogger(c, h.logger, err)
 }

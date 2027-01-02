@@ -14,19 +14,18 @@ import (
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/singleflight"
 
-	"simple_bilibili/backend/internal/infra/rocketmq"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/modules/video"
-	"simple_bilibili/backend/internal/mq"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/snowflake"
-	"simple_bilibili/backend/internal/ws"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	ws "simple_bilibili/backend/internal/transport/websocket"
 )
 
 type Service struct {
 	videos       *video.Service
 	store        *Store
 	hub          *ws.Hub
-	publisher    *rocketmq.Producer
+	publisher    *mq.Producer
 	ids          *snowflake.Generator
 	logger       *slog.Logger
 	segmentLoads singleflight.Group
@@ -34,7 +33,7 @@ type Service struct {
 }
 
 // NewService 装配弹幕服务及统计投递通知通道。
-func NewService(videos *video.Service, store *Store, hub *ws.Hub, publisher *rocketmq.Producer, ids *snowflake.Generator, logger *slog.Logger) *Service {
+func NewService(videos *video.Service, store *Store, hub *ws.Hub, publisher *mq.Producer, ids *snowflake.Generator, logger *slog.Logger) *Service {
 	return &Service{wake: make(chan struct{}, 1), videos: videos, store: store, hub: hub, publisher: publisher, ids: ids, logger: logger}
 }
 
@@ -44,7 +43,7 @@ func (s *Service) Send(ctx context.Context, userID int64, bvid string, input sen
 		return Message{}, err
 	}
 	if input.TimeOffsetMS > max(int64(info.DurationSec)*1000+2000, 1000) {
-		return Message{}, errcode.InvalidParams
+		return Message{}, httptransport.ErrInvalidParams
 	}
 	item := Message{ID: s.ids.Next(), VideoID: info.VideoID, PartID: info.PartID, UserID: userID,
 		Content: input.Content, TimeOffsetMS: input.TimeOffsetMS, Mode: input.Mode, FontSize: input.FontSize, Color: input.Color,
@@ -56,7 +55,7 @@ func (s *Service) Send(ctx context.Context, userID int64, bvid string, input sen
 	if err := s.hub.BroadcastVideo(item.VideoID, "danmaku", item); err != nil {
 		return Message{}, err
 	}
-	if _, err := s.publisher.PublishJSON(ctx, mq.DanmakuPersistTopic, item, rocketmq.WithKeys(strconv.FormatInt(item.ID, 10))); err != nil {
+	if _, err := s.publisher.PublishJSON(ctx, mq.DanmakuPersistTopic, item, mq.WithKeys(strconv.FormatInt(item.ID, 10))); err != nil {
 		return Message{}, err
 	}
 	// 热数据与数据库段分开保存，发布后立即可查。

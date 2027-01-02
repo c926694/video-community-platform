@@ -25,8 +25,8 @@ import (
 	"simple_bilibili/backend/internal/config"
 	"simple_bilibili/backend/internal/infra/minio"
 	"simple_bilibili/backend/internal/infra/mysql"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/snowflake"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 	"simple_bilibili/backend/migrations"
 )
 
@@ -132,7 +132,7 @@ func TestLateMergeIntegration(t *testing.T) {
 	if retry.Status != statusMerging {
 		t.Fatal("误报合并完成", retry.Status)
 	}
-	if err := svc.Abort(ctx, 1, init.TaskID); !errors.Is(err, errcode.InvalidUploadState) {
+	if err := svc.Abort(ctx, 1, init.TaskID); !errors.Is(err, httptransport.ErrInvalidUploadState) {
 		t.Fatal("取消覆盖合并", err)
 	}
 	must(svc.inspectTasks(ctx, statusUploading, time.Now().Add(-24*time.Hour)))

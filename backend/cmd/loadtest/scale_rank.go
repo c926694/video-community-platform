@@ -9,12 +9,11 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"simple_bilibili/backend/internal/bootstrap"
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/pkg/snowflake"
 )
 
-var applyBatch func(context.Context, *bootstrap.App, []rocketmq.Message) error
+var applyBatch func(context.Context, *bootstrap.App, []mq.Message) error
 var refreshRanks func(context.Context, *bootstrap.App) error
 var initialScore func(float64, time.Time) float64
 
@@ -31,7 +30,7 @@ func (s *suite) scaleRanks(ctx context.Context, app *bootstrap.App) error {
 		}
 		previous = size
 		for _, n := range []int{100, 1000, 10000} {
-			batch := make([]rocketmq.Message, n)
+			batch := make([]mq.Message, n)
 			for i := range batch {
 				body, err := json.Marshal(mq.VideoStatDelta{EventID: ids.Next(), VideoID: int64(i + 1), PlayDelta: 1})
 				if err != nil {
@@ -105,7 +104,7 @@ func (s *suite) sqlStats(ctx context.Context) (map[string]int64, error) {
 	return stats, rows.Err()
 }
 
-func (s *suite) rankWindow(ctx context.Context, app *bootstrap.App, size int, batch []rocketmq.Message) error {
+func (s *suite) rankWindow(ctx context.Context, app *bootstrap.App, size int, batch []mq.Message) error {
 	n := len(batch)
 	query := "SELECT SUM(play_count) FROM video_stat WHERE video_id BETWEEN 1 AND ?"
 	before, err := s.count(ctx, query, n)

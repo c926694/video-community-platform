@@ -11,27 +11,26 @@ import (
 
 	"simple_bilibili/backend/internal/config"
 	"simple_bilibili/backend/internal/infra/metrics"
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
-	"simple_bilibili/backend/internal/pkg/errcode"
+	"simple_bilibili/backend/internal/infra/mq"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 func (s *Service) Run(ctx context.Context, cfg config.RocketMQ, recorder *metrics.Recorder) error {
 	group, ctx := errgroup.WithContext(ctx)
 	for _, stream := range []struct {
 		topic, group string
-		handle       rocketmq.PullBatchHandler
+		handle       mq.PullBatchHandler
 	}{
 		{mq.DynamicFanoutTopic, mq.DynamicFanoutConsumerGroup, s.fanoutBatch},
 		{mq.NotificationTopic, mq.NotificationConsumerGroup, s.notificationBatch},
 	} {
-		client, err := rocketmq.NewPullConsumer(ctx, cfg, stream.group,
-			rocketmq.WithPullConsumeFromWhere(rocketmq.ConsumeFromFirstOffset), rocketmq.WithPullMetrics(recorder))
+		client, err := mq.NewPullConsumer(ctx, cfg, stream.group,
+			mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(recorder))
 		if err != nil {
 			return err
 		}
 		group.Go(func() error {
-			return client.RunBatch(ctx, stream.topic, "*", rocketmq.PullBatchConfig{
+			return client.RunBatch(ctx, stream.topic, "*", mq.PullBatchConfig{
 				BatchSize: 64, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
 			}, stream.handle)
 		})
@@ -73,9 +72,9 @@ func (s *Service) flushOutbox(ctx context.Context) error {
 					return err
 				}
 			} else {
-				opts := []rocketmq.SendOption{rocketmq.WithKeys(strconv.FormatInt(row.ID, 10))}
+				opts := []mq.SendOption{mq.WithKeys(strconv.FormatInt(row.ID, 10))}
 				if row.DeliverAt != nil && row.DeliverAt.After(time.Now()) {
-					opts = append(opts, rocketmq.WithDeliverAt(*row.DeliverAt))
+					opts = append(opts, mq.WithDeliverAt(*row.DeliverAt))
 				}
 				if _, err := s.producer.PublishJSON(ctx, row.Topic, json.RawMessage(row.Payload), opts...); err != nil {
 					return err
@@ -91,7 +90,7 @@ func (s *Service) flushOutbox(ctx context.Context) error {
 	}
 }
 
-func (s *Service) fanoutBatch(ctx context.Context, messages []rocketmq.Message) error {
+func (s *Service) fanoutBatch(ctx context.Context, messages []mq.Message) error {
 	for _, msg := range messages {
 		var event mq.DynamicFanoutEvent
 		if err := msg.DecodeJSON(&event); err != nil || event.AuthorID <= 0 || (event.DynamicID <= 0 && (event.VideoID <= 0 || event.PublishedAt.IsZero())) {
@@ -118,14 +117,14 @@ func (s *Service) fanoutBatch(ctx context.Context, messages []rocketmq.Message) 
 
 func (s *Service) fanout(ctx context.Context, id int64) error {
 	row, err := s.store.dynamic(ctx, id)
-	if errors.Is(err, errcode.DynamicNotFound) {
+	if errors.Is(err, httptransport.ErrDynamicNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 	author, err := s.users.SocialAccount(ctx, row.UserID)
-	if errors.Is(err, errcode.UserNotFound) {
+	if errors.Is(err, httptransport.ErrUserNotFound) {
 		return nil
 	}
 	if err != nil {
@@ -159,7 +158,7 @@ func (s *Service) fanout(ctx context.Context, id int64) error {
 	}
 }
 
-func (s *Service) notificationBatch(ctx context.Context, messages []rocketmq.Message) error {
+func (s *Service) notificationBatch(ctx context.Context, messages []mq.Message) error {
 	for _, msg := range messages {
 		var event mq.NotificationEvent
 		if err := msg.DecodeJSON(&event); err != nil || event.ID <= 0 || event.ReceiverID <= 0 ||

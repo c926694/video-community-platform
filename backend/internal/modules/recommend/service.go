@@ -10,8 +10,8 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"simple_bilibili/backend/internal/infra/metrics"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/modules/video"
-	"simple_bilibili/backend/internal/mq"
 )
 
 const profileTTL = 30 * 24 * time.Hour

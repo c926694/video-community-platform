@@ -6,13 +6,13 @@ import (
 	"log/slog"
 	"testing"
 
-	"simple_bilibili/backend/internal/infra/rocketmq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 func TestHandlerTraceID(t *testing.T) {
 	var out bytes.Buffer
 	log := slog.New(NewHandler(&out, nil)).With("module", "video")
-	log.InfoContext(rocketmq.WithTraceID(t.Context(), "video-request-1"), "测试日志")
+	log.InfoContext(mq.WithTraceID(t.Context(), "video-request-1"), "测试日志")
 	log.InfoContext(t.Context(), "后台日志")
 	decoder := json.NewDecoder(&out)
 	var traced, background map[string]any

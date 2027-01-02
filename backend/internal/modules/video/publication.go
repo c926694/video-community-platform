@@ -10,11 +10,9 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"simple_bilibili/backend/internal/config"
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/middleware"
-	"simple_bilibili/backend/internal/mq"
-	"simple_bilibili/backend/internal/pkg/errcode"
-	"simple_bilibili/backend/internal/pkg/response"
+	"simple_bilibili/backend/internal/infra/mq"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 type publicationInput struct {
@@ -40,7 +38,7 @@ func (h *Handler) publication(c *gin.Context) {
 	}
 	var input publicationInput
 	if err := c.ShouldBindJSON(&input); err != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	switch input.Action {
@@ -52,7 +50,7 @@ func (h *Handler) publication(c *gin.Context) {
 		ok = false
 	}
 	if !ok {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	data, err := h.service.updatePublication(c.Request.Context(), c.GetInt64(middleware.UserIDKey), code, input)
@@ -95,7 +93,7 @@ func (s *Service) updatePublication(ctx context.Context, authorID int64, code st
 			return err
 		}
 		if row.PublishedAt != nil || row.Status == statusWithdrawn {
-			return errcode.InvalidVideoState
+			return httptransport.ErrInvalidVideoState
 		}
 		previous = row
 		row.ScheduledPublishAt = input.At
@@ -108,7 +106,7 @@ func (s *Service) updatePublication(ctx context.Context, authorID int64, code st
 				return err
 			}
 			if len(parts) == 0 {
-				return errcode.InvalidVideoState
+				return httptransport.ErrInvalidVideoState
 			}
 			row.Status = statusTranscoding
 			summarize(&row, parts, time.Now().UTC())
@@ -136,14 +134,14 @@ func (s *Service) recordPublicationChange(ctx context.Context, row, previous vid
 }
 
 func (s *Service) RunPublication(ctx context.Context, cfg config.RocketMQ) error {
-	client, err := rocketmq.NewPullConsumer(ctx, cfg, mq.VideoPublishConsumerGroup,
-		rocketmq.WithPullConsumeFromWhere(rocketmq.ConsumeFromFirstOffset), rocketmq.WithPullMetrics(s.metrics))
+	client, err := mq.NewPullConsumer(ctx, cfg, mq.VideoPublishConsumerGroup,
+		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(s.metrics))
 	if err != nil {
 		return err
 	}
-	return client.RunBatch(ctx, mq.VideoPublishTopic, "*", rocketmq.PullBatchConfig{
+	return client.RunBatch(ctx, mq.VideoPublishTopic, "*", mq.PullBatchConfig{
 		BatchSize: 32, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
-	}, func(ctx context.Context, messages []rocketmq.Message) error {
+	}, func(ctx context.Context, messages []mq.Message) error {
 		for _, msg := range messages {
 			var event publicationEvent
 			if err := msg.DecodeJSON(&event); err != nil || event.VideoID <= 0 || event.At.IsZero() {

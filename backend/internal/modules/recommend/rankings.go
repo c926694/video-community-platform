@@ -9,8 +9,8 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"simple_bilibili/backend/internal/modules/video"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/hotrank"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 const rankingResponseTTL = 30 * time.Second
@@ -81,7 +81,7 @@ func (s *Service) buildRankings(ctx context.Context, categoryID int32) (rankings
 			return rankingsResponse{}, err
 		}
 		if !enabled {
-			return rankingsResponse{}, errcode.CategoryNotFound
+			return rankingsResponse{}, httptransport.ErrCategoryNotFound
 		}
 	}
 	entries, err := s.videos.HotRanking(ctx, categoryID, rankCapacity(categoryID))

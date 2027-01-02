@@ -10,8 +10,8 @@ import (
 	"simple_bilibili/backend/internal/infra/ffmpeg"
 	"simple_bilibili/backend/internal/infra/metrics"
 	"simple_bilibili/backend/internal/infra/minio"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/infra/outbox"
-	"simple_bilibili/backend/internal/infra/rocketmq"
 	"simple_bilibili/backend/internal/modules/like"
 	"simple_bilibili/backend/internal/modules/upload"
 	"simple_bilibili/backend/internal/modules/user"
@@ -32,7 +32,7 @@ type Service struct {
 	uploads       *upload.Service
 	likes         LikeCounter
 	objects       *minio.Client
-	publisher     *rocketmq.Producer
+	publisher     *mq.Producer
 	outbox        *outbox.Store
 	ids           *snowflake.Generator
 	logger        *slog.Logger
@@ -44,7 +44,7 @@ type Service struct {
 	listLoads     singleflight.Group
 }
 
-func NewService(store *Store, users *user.Service, uploads *upload.Service, objects *minio.Client, publisher *rocketmq.Producer, ids *snowflake.Generator, logger *slog.Logger, recorder *metrics.Recorder, socialOutbox *outbox.Store) *Service {
+func NewService(store *Store, users *user.Service, uploads *upload.Service, objects *minio.Client, publisher *mq.Producer, ids *snowflake.Generator, logger *slog.Logger, recorder *metrics.Recorder, socialOutbox *outbox.Store) *Service {
 	return &Service{detailOrigins: make(chan struct{}, 16), store: store, users: users, uploads: uploads, objects: objects, publisher: publisher, ids: ids, logger: logger, metrics: recorder, outbox: socialOutbox}
 }
 

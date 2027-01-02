@@ -17,15 +17,14 @@ import (
 	"simple_bilibili/backend/internal/infra/ffmpeg"
 	"simple_bilibili/backend/internal/infra/metrics"
 	"simple_bilibili/backend/internal/infra/minio"
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 type Consumer struct {
 	service  *Service
 	ffmpeg   *ffmpeg.Client
 	config   config.FFmpeg
-	client   *rocketmq.PushConsumer
+	client   *mq.PushConsumer
 	ctx      context.Context
 	cancel   context.CancelFunc
 	slots    chan struct{}
@@ -39,11 +38,11 @@ func (s *Service) StartConsumer(ctx context.Context, messaging config.RocketMQ, 
 		return nil, fmt.Errorf("创建转码工作目录: %w", err)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	client, err := rocketmq.NewPushConsumer(ctx, messaging, mq.VideoTranscodeConsumerGroup,
-		rocketmq.WithConsumeFromWhere(rocketmq.ConsumeFromFirstOffset),
-		rocketmq.WithPushMetrics(s.metrics),
+	client, err := mq.NewPushConsumer(ctx, messaging, mq.VideoTranscodeConsumerGroup,
+		mq.WithConsumeFromWhere(mq.ConsumeFromFirstOffset),
+		mq.WithPushMetrics(s.metrics),
 		// 等待信号量与执行任务分别受根上下文和 FFmpeg 执行期限控制。
-		rocketmq.WithHandleTimeout(time.Duration(1<<63-1)))
+		mq.WithHandleTimeout(time.Duration(1<<63-1)))
 	if err != nil {
 		cancel()
 		return nil, err
@@ -94,7 +93,7 @@ func (c *Consumer) dispatchLoop() {
 	}
 }
 
-func (c *Consumer) handle(messageCtx context.Context, msg rocketmq.Message) error {
+func (c *Consumer) handle(messageCtx context.Context, msg mq.Message) error {
 	c.mu.Lock()
 	if c.closing {
 		c.mu.Unlock()
@@ -106,10 +105,10 @@ func (c *Consumer) handle(messageCtx context.Context, msg rocketmq.Message) erro
 
 	var event mq.VideoTranscodeTask
 	if err := msg.DecodeJSON(&event); err != nil {
-		return rocketmq.PermanentError(err)
+		return mq.PermanentError(err)
 	}
 	if event.VideoID <= 0 || event.PartID <= 0 || event.AuthorID <= 0 || event.JobID <= 0 || event.Attempt < 0 || event.RawObjectKey == "" {
-		return rocketmq.PermanentError(errors.New("无效的稿件转码消息"))
+		return mq.PermanentError(errors.New("无效的稿件转码消息"))
 	}
 	select {
 	case c.slots <- struct{}{}:
@@ -117,7 +116,7 @@ func (c *Consumer) handle(messageCtx context.Context, msg rocketmq.Message) erro
 	case <-c.ctx.Done():
 		return c.ctx.Err()
 	}
-	root := rocketmq.WithTraceID(c.ctx, rocketmq.TraceIDFromContext(messageCtx))
+	root := mq.WithTraceID(c.ctx, mq.TraceIDFromContext(messageCtx))
 	ctx, cancel := context.WithTimeout(root, c.config.TaskTimeout)
 	defer cancel()
 	// 领取分 P 后才启动 FFmpeg，重复消息会被忽略。
@@ -152,7 +151,7 @@ func (c *Consumer) handle(messageCtx context.Context, msg rocketmq.Message) erro
 		result = metrics.TranscodeSuccess
 	} else if !canceled && delay == 0 {
 		result = metrics.TranscodeFailed
-		return rocketmq.PermanentError(workErr)
+		return mq.PermanentError(workErr)
 	}
 	return nil
 }

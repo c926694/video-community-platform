@@ -4,21 +4,21 @@ import (
 	"context"
 	"time"
 
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/modules/user"
-	"simple_bilibili/backend/internal/mq"
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 func (s *Service) Follow(ctx context.Context, viewer, target int64, wanted bool) (followResult, error) {
 	if viewer == target && wanted {
-		return followResult{}, errcode.CannotFollowSelf
+		return followResult{}, httptransport.ErrCannotFollowSelf
 	}
 	other, err := s.users.SocialAccount(ctx, target)
 	if err != nil {
 		return followResult{}, err
 	}
 	if other.Status != 1 {
-		return followResult{}, errcode.UserNotFound
+		return followResult{}, httptransport.ErrUserNotFound
 	}
 	err = s.store.inTransaction(ctx, func(ctx context.Context) error {
 		// 只有数据库确认关注关系发生变更时，计数和通知才随之写入。

@@ -5,13 +5,13 @@ import (
 	"log/slog"
 
 	"simple_bilibili/backend/internal/infra/minio"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/infra/outbox"
-	"simple_bilibili/backend/internal/infra/rocketmq"
 	"simple_bilibili/backend/internal/modules/comment"
 	"simple_bilibili/backend/internal/modules/user"
 	"simple_bilibili/backend/internal/modules/video"
 	"simple_bilibili/backend/internal/pkg/snowflake"
-	"simple_bilibili/backend/internal/ws"
+	ws "simple_bilibili/backend/internal/transport/websocket"
 )
 
 type Service struct {
@@ -20,7 +20,7 @@ type Service struct {
 	videos    *video.Service
 	comments  *comment.Service
 	objects   *minio.Client
-	producer  *rocketmq.Producer
+	producer  *mq.Producer
 	outbox    *outbox.Store
 	ids       *snowflake.Generator
 	logger    *slog.Logger
@@ -29,7 +29,7 @@ type Service struct {
 	hub       *ws.Hub
 }
 
-func NewService(users *user.Service, videos *video.Service, comments *comment.Service, store *Store, objects *minio.Client, producer *rocketmq.Producer,
+func NewService(users *user.Service, videos *video.Service, comments *comment.Service, store *Store, objects *minio.Client, producer *mq.Producer,
 	ids *snowflake.Generator, logger *slog.Logger, threshold int, socialOutbox *outbox.Store, hub *ws.Hub) *Service {
 	return &Service{users: users, videos: videos, comments: comments, store: store, objects: objects, producer: producer, ids: ids, logger: logger, threshold: threshold, wake: make(chan struct{}, 1), outbox: socialOutbox, hub: hub}
 }

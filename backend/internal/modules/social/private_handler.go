@@ -7,9 +7,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"simple_bilibili/backend/internal/middleware"
-	"simple_bilibili/backend/internal/pkg/errcode"
-	"simple_bilibili/backend/internal/pkg/response"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 func RegisterPrivateRoutes(router *gin.Engine, api *gin.RouterGroup, h *Handler, auth gin.HandlerFunc) {
@@ -26,7 +25,7 @@ func RegisterPrivateRoutes(router *gin.Engine, api *gin.RouterGroup, h *Handler,
 func privatePageInput(c *gin.Context) (int64, int, bool) {
 	size, err := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 	if err != nil || size < 1 || size > 50 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return 0, 0, false
 	}
 	raw := c.Query("cursor")
@@ -35,7 +34,7 @@ func privatePageInput(c *gin.Context) (int64, int, bool) {
 	}
 	cursor, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || cursor <= 0 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return 0, 0, false
 	}
 	return cursor, size, true
@@ -51,14 +50,14 @@ func (h *Handler) privateConversations(c *gin.Context) {
 func (h *Handler) sendPrivate(c *gin.Context) {
 	var input privateSend
 	if err := c.ShouldBindJSON(&input); err != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	input.Content = strings.TrimSpace(input.Content)
 	input.ClientID = strings.TrimSpace(input.ClientID)
 	if input.RecipientID <= 0 || input.Content == "" || utf8.RuneCountInString(input.Content) > 1000 ||
 		input.ClientID == "" || utf8.RuneCountInString(input.ClientID) > 64 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	data, err := h.service.sendPrivate(c.Request.Context(), viewer(c), input)
@@ -85,7 +84,7 @@ func (h *Handler) readPrivate(c *gin.Context) {
 		MessageID int64 `json:"last_read_message_id,string"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil || input.MessageID <= 0 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	data, err := h.service.readPrivate(c.Request.Context(), viewer(c), id, input.MessageID)

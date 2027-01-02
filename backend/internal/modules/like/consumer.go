@@ -11,20 +11,19 @@ import (
 
 	"simple_bilibili/backend/internal/config"
 	"simple_bilibili/backend/internal/infra/metrics"
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 // Run 启动点赞聚合刷盘定时协程以及计数与关系两个 RocketMQ 拉模式消费者。
 func (s *Service) Run(ctx context.Context, cfg config.RocketMQ, recorder *metrics.Recorder) error {
 	// 1. 初始化计数与关系两个拉模式消费者，确保批失败原地重试不跳过位点。
-	countConsumer, err := rocketmq.NewPullConsumer(ctx, cfg, mq.LikeCountSyncConsumerGroup,
-		rocketmq.WithPullConsumeFromWhere(rocketmq.ConsumeFromFirstOffset), rocketmq.WithPullMetrics(recorder))
+	countConsumer, err := mq.NewPullConsumer(ctx, cfg, mq.LikeCountSyncConsumerGroup,
+		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(recorder))
 	if err != nil {
 		return err
 	}
-	recordConsumer, err := rocketmq.NewPullConsumer(ctx, cfg, mq.LikeRecordSyncConsumerGroup,
-		rocketmq.WithPullConsumeFromWhere(rocketmq.ConsumeFromFirstOffset), rocketmq.WithPullMetrics(recorder))
+	recordConsumer, err := mq.NewPullConsumer(ctx, cfg, mq.LikeRecordSyncConsumerGroup,
+		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(recorder))
 	if err != nil {
 		return err
 	}
@@ -53,14 +52,14 @@ func (s *Service) Run(ctx context.Context, cfg config.RocketMQ, recorder *metric
 
 	// 3. 启动点赞计数聚合消费者。
 	group.Go(func() error {
-		return countConsumer.RunBatch(ctx, mq.LikeCountSyncTopic, "*", rocketmq.PullBatchConfig{
+		return countConsumer.RunBatch(ctx, mq.LikeCountSyncTopic, "*", mq.PullBatchConfig{
 			BatchSize: 64, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
 		}, s.consumeCountBatch)
 	})
 
 	// 4. 启动点赞关系顺序批量落库消费者。
 	group.Go(func() error {
-		return recordConsumer.RunBatch(ctx, mq.LikeRecordSyncTopic, "*", rocketmq.PullBatchConfig{
+		return recordConsumer.RunBatch(ctx, mq.LikeRecordSyncTopic, "*", mq.PullBatchConfig{
 			BatchSize: 128, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
 		}, s.consumeRecordBatch)
 	})
@@ -94,7 +93,7 @@ func (s *Service) flushDeltas(ctx context.Context, bizType uint8) error {
 			Delta:    item.Delta,
 		}
 		if _, err := s.publisher.PublishJSON(ctx, mq.LikeCountSyncTopic, event,
-			rocketmq.WithKeys(strconv.FormatInt(event.EventID, 10)),
+			mq.WithKeys(strconv.FormatInt(event.EventID, 10)),
 		); err != nil {
 			return err
 		}
@@ -131,8 +130,8 @@ func (s *Service) flushRecords(ctx context.Context, bizType uint8) error {
 			TimestampMs: item.TimestampMs,
 		}
 		if _, err := s.publisher.PublishJSON(ctx, mq.LikeRecordSyncTopic, change,
-			rocketmq.WithKeys(strconv.FormatInt(change.EventID, 10)),
-			rocketmq.WithShardingKey(strconv.FormatInt(change.UserID, 10)),
+			mq.WithKeys(strconv.FormatInt(change.EventID, 10)),
+			mq.WithShardingKey(strconv.FormatInt(change.UserID, 10)),
 		); err != nil {
 			return err
 		}
@@ -144,7 +143,7 @@ func (s *Service) flushRecords(ctx context.Context, bizType uint8) error {
 }
 
 // consumeCountBatch 消费一批点赞计数净增量事件，幂等更新 like_stat 并同步下游派生统计。
-func (s *Service) consumeCountBatch(ctx context.Context, batch []rocketmq.Message) error {
+func (s *Service) consumeCountBatch(ctx context.Context, batch []mq.Message) error {
 	// 1. 解析本批消息并按目标整理待应用事件。
 	events := make([]mq.LikeCountDeltaEvent, 0, len(batch))
 	for _, msg := range batch {
@@ -225,7 +224,7 @@ func (s *Service) consumeCountBatch(ctx context.Context, batch []rocketmq.Messag
 			LikeDelta: event.Delta,
 		}
 		if _, err := s.publisher.PublishJSON(ctx, mq.VideoStatSyncTopic, videoDelta,
-			rocketmq.WithKeys(strconv.FormatInt(videoDelta.EventID, 10)),
+			mq.WithKeys(strconv.FormatInt(videoDelta.EventID, 10)),
 		); err != nil {
 			return fmt.Errorf("转发视频点赞聚合增量: %w", err)
 		}
@@ -234,7 +233,7 @@ func (s *Service) consumeCountBatch(ctx context.Context, batch []rocketmq.Messag
 }
 
 // consumeRecordBatch 顺序消费一批点赞关系变更，批内折叠后分别批量插入与批量删除 like_record。
-func (s *Service) consumeRecordBatch(ctx context.Context, batch []rocketmq.Message) error {
+func (s *Service) consumeRecordBatch(ctx context.Context, batch []mq.Message) error {
 	// 1. 按消息到达顺序在内存中折叠同一 (biz_type, user_id, target_id) 的多次变更，只保留最终态。
 	type compositeKey struct {
 		bizType  uint8

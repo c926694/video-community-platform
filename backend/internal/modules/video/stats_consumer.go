@@ -8,8 +8,7 @@ import (
 	"time"
 
 	"simple_bilibili/backend/internal/config"
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/pkg/hotrank"
 	"simple_bilibili/backend/internal/pkg/snowflake"
 )
@@ -19,19 +18,19 @@ func (s *Service) RunStatSync(ctx context.Context, cfg config.RocketMQ) error {
 	if err != nil {
 		return fmt.Errorf("读取热榜切换时间: %w", err)
 	}
-	client, err := rocketmq.NewPullConsumer(ctx, cfg, mq.VideoStatSyncConsumerGroup,
-		rocketmq.WithPullConsumeFromWhere(rocketmq.ConsumeFromFirstOffset), rocketmq.WithPullMetrics(s.metrics))
+	client, err := mq.NewPullConsumer(ctx, cfg, mq.VideoStatSyncConsumerGroup,
+		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(s.metrics))
 	if err != nil {
 		return err
 	}
-	return client.RunBatch(ctx, mq.VideoStatSyncTopic, "*", rocketmq.PullBatchConfig{
+	return client.RunBatch(ctx, mq.VideoStatSyncTopic, "*", mq.PullBatchConfig{
 		BatchSize: 64, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
-	}, func(ctx context.Context, batch []rocketmq.Message) error {
+	}, func(ctx context.Context, batch []mq.Message) error {
 		return s.consumeStatBatch(ctx, batch, cutover)
 	})
 }
 
-func (s *Service) consumeStatBatch(ctx context.Context, batch []rocketmq.Message, cutover int64) error {
+func (s *Service) consumeStatBatch(ctx context.Context, batch []mq.Message, cutover int64) error {
 	for _, msg := range batch {
 		var event mq.VideoStatDelta
 		if err := msg.DecodeJSON(&event); err != nil || event.EventID <= 0 || event.VideoID <= 0 {

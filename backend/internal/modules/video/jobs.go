@@ -8,8 +8,7 @@ import (
 	"strconv"
 	"time"
 
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 func (s *Service) invalidate(ctx context.Context, code string, id int64) error {
@@ -21,9 +20,9 @@ func (s *Service) invalidate(ctx context.Context, code string, id int64) error {
 
 func (s *Service) dispatch(ctx context.Context, row video, p part) error {
 	event := mq.VideoTranscodeTask{VideoID: row.ID, PartID: p.ID, AuthorID: row.AuthorID, RawObjectKey: p.RawKey, Attempt: p.Attempt, JobID: p.JobID}
-	options := []rocketmq.SendOption{rocketmq.WithKeys(strconv.FormatInt(p.ID, 10), strconv.FormatInt(p.JobID, 10))}
+	options := []mq.SendOption{mq.WithKeys(strconv.FormatInt(p.ID, 10), strconv.FormatInt(p.JobID, 10))}
 	if delay := time.Until(*p.DispatchAt); delay > 0 {
-		options = append(options, rocketmq.WithDelay(delay))
+		options = append(options, mq.WithDelay(delay))
 	}
 	if _, err := s.publisher.PublishJSON(ctx, mq.VideoTranscodeTopic, event, options...); err != nil {
 		return err

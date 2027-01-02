@@ -10,8 +10,8 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/tx"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type Store struct {
@@ -146,11 +146,11 @@ func duplicateAccountError(err error) error {
 	}
 	for _, conflict := range []struct {
 		index string
-		code  errcode.Code
+		code  *httptransport.BizError
 	}{
-		{"uk_user_username", errcode.UsernameExists},
-		{"uk_user_email", errcode.EmailExists},
-		{"uk_user_phone", errcode.PhoneExists},
+		{"uk_user_username", httptransport.ErrUsernameExists},
+		{"uk_user_email", httptransport.ErrEmailExists},
+		{"uk_user_phone", httptransport.ErrPhoneExists},
 	} {
 		if strings.HasSuffix(constraint.Message, "."+conflict.index+"'") ||
 			strings.HasSuffix(constraint.Message, " '"+conflict.index+"'") {

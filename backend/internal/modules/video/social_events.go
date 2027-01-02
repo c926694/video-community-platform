@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 func (s *Service) recordSocialState(ctx context.Context, current, previous video) error {

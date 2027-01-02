@@ -5,8 +5,7 @@ import (
 	"strconv"
 	"time"
 
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 func (s *Service) notify() {
@@ -43,7 +42,7 @@ func (s *Service) flush(ctx context.Context) error {
 		for _, event := range events {
 			// Broker 确认后才删除记录，重投沿用同一事件 ID。
 			if _, err := s.publisher.PublishJSON(ctx, mq.VideoStatSyncTopic, event,
-				rocketmq.WithKeys(strconv.FormatInt(event.EventID, 10))); err != nil {
+				mq.WithKeys(strconv.FormatInt(event.EventID, 10))); err != nil {
 				return err
 			}
 			if err := s.store.confirm(ctx, event.EventID); err != nil {

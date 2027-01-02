@@ -15,7 +15,7 @@ import (
 	"simple_bilibili/backend/internal/config"
 	"simple_bilibili/backend/internal/infra/mysql"
 	"simple_bilibili/backend/internal/modules/user"
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 	"simple_bilibili/backend/migrations"
 )
 
@@ -104,7 +104,7 @@ func TestBloomIntegration(t *testing.T) {
 		}
 		before := selects()
 		for i, code := range invalid {
-			if _, err := svc.DetailByCode(ctx, code, int64(i%2)); err != errcode.VideoNotFound {
+			if _, err := svc.DetailByCode(ctx, code, int64(i%2)); err != httptransport.ErrVideoNotFound {
 				t.Fatalf("无效编号 %q: %v", code, err)
 			}
 		}
@@ -121,13 +121,13 @@ func TestBloomIntegration(t *testing.T) {
 	if n, err := client.Exists(ctx, keys[4:]...).Result(); err != nil || n != 0 {
 		t.Fatal("无效编号污染空缓存", n, err)
 	}
-	if _, err := svc.DetailByCode(ctx, "BVprivate", 0); err != errcode.VideoNotFound {
+	if _, err := svc.DetailByCode(ctx, "BVprivate", 0); err != httptransport.ErrVideoNotFound {
 		t.Fatal(err)
 	}
 	if _, err := svc.DetailByCode(ctx, "BVprivate", 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.DetailByCode(ctx, "BVprivate", 2); err != errcode.VideoNotFound {
+	if _, err := svc.DetailByCode(ctx, "BVprivate", 2); err != httptransport.ErrVideoNotFound {
 		t.Fatal("越权", err)
 	}
 	if _, err := svc.DetailByCode(ctx, "BVpublic", 0); err != nil {
@@ -173,7 +173,7 @@ func TestBloomIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys = append(keys, detailCacheKey(row.BVID))
-	if _, err := svc.DetailByCode(ctx, row.BVID, 0); err != errcode.VideoNotFound {
+	if _, err := svc.DetailByCode(ctx, row.BVID, 0); err != httptransport.ErrVideoNotFound {
 		t.Fatal(err)
 	}
 	// 过期快照、键丢失、Redis 不可用时不能把合法编号判为不存在。

@@ -7,10 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"simple_bilibili/backend/internal/infra/rocketmq"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/modules/video"
-	"simple_bilibili/backend/internal/mq"
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type progressResponse struct {
@@ -44,10 +43,10 @@ func (s *Service) Progress(ctx context.Context, userID int64, bvid string, partI
 		return progressResponse{}, err
 	}
 	if !updated {
-		return progressResponse{}, errcode.InvalidParams
+		return progressResponse{}, httptransport.ErrInvalidParams
 	}
 	// 热进度即时可见，批量消费负责保存历史。
-	if _, err := s.publisher.PublishJSON(ctx, mq.WatchHistorySyncTopic, event, rocketmq.WithKeys(strconv.FormatInt(event.ID, 10))); err != nil {
+	if _, err := s.publisher.PublishJSON(ctx, mq.WatchHistorySyncTopic, event, mq.WithKeys(strconv.FormatInt(event.ID, 10))); err != nil {
 		return progressResponse{}, err
 	}
 	return progressResponse{event.VideoID, event.PartID, event.Progress, event.WatchedAt}, nil
@@ -166,7 +165,7 @@ func afterDelete(row mq.WatchHistoryEvent, marks map[string]int64) bool {
 	return row.WatchedAt.UnixMicro() > max(marks["all"], marks[strconv.FormatInt(row.VideoID, 10)])
 }
 
-func (s *Service) persistHistory(ctx context.Context, batch []rocketmq.Message) error {
+func (s *Service) persistHistory(ctx context.Context, batch []mq.Message) error {
 	latest := make(map[[2]int64]mq.WatchHistoryEvent)
 	for _, msg := range batch {
 		var row mq.WatchHistoryEvent

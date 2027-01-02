@@ -4,14 +4,14 @@ import (
 	"context"
 	"errors"
 
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/media"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 func (s *Service) verifyAvatar(ctx context.Context, userID int64, url string) error {
 	err := media.VerifyOwnedImage(ctx, s.objects, "avatars", userID, url)
 	if errors.Is(err, media.ErrInvalidImage) {
-		return errcode.InvalidParams
+		return httptransport.ErrInvalidParams
 	}
 	return err
 }
@@ -19,7 +19,7 @@ func (s *Service) verifyAvatar(ctx context.Context, userID int64, url string) er
 func (s *Service) promoteAvatar(ctx context.Context, userID int64, url string) (string, error) {
 	promoted, err := media.PromoteOwnedImage(ctx, s.objects, "avatars", userID, url)
 	if errors.Is(err, media.ErrInvalidImage) {
-		return "", errcode.InvalidParams
+		return "", httptransport.ErrInvalidParams
 	}
 	return promoted, err
 }

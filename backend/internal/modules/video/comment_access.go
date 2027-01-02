@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type CommentVideo struct {
@@ -17,7 +17,7 @@ type CommentVideo struct {
 func (s *Service) CommentVideoByID(ctx context.Context, id int64, lock bool) (CommentVideo, error) {
 	row, err := s.store.byID(ctx, id, lock)
 	if errors.Is(err, sql.ErrNoRows) {
-		return CommentVideo{}, errcode.VideoNotFound
+		return CommentVideo{}, httptransport.ErrVideoNotFound
 	}
 	if err != nil {
 		return CommentVideo{}, err

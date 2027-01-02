@@ -9,8 +9,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 const (
@@ -110,6 +109,6 @@ func (s *Service) flushPlays(ctx context.Context) error {
 }
 
 func (s *Service) publishDelta(ctx context.Context, event mq.VideoStatDelta) error {
-	_, err := s.publisher.PublishJSON(ctx, mq.VideoStatSyncTopic, event, rocketmq.WithKeys(strconv.FormatInt(event.EventID, 10)))
+	_, err := s.publisher.PublishJSON(ctx, mq.VideoStatSyncTopic, event, mq.WithKeys(strconv.FormatInt(event.EventID, 10)))
 	return err
 }

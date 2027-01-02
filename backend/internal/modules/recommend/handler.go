@@ -1,16 +1,14 @@
 package recommend
 
 import (
-	"errors"
 	"log/slog"
 	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
-	"simple_bilibili/backend/internal/middleware"
-	"simple_bilibili/backend/internal/pkg/errcode"
-	"simple_bilibili/backend/internal/pkg/response"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 const maxFeedSize = 30
@@ -32,7 +30,7 @@ func (h *Handler) rankings(c *gin.Context) {
 	}
 	categoryID, err := strconv.ParseInt(c.DefaultQuery("category_id", "0"), 10, 32)
 	if err != nil || categoryID < 0 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	items, err := h.service.Rankings(c.Request.Context(), int32(categoryID), limit)
@@ -75,7 +73,7 @@ func (h *Handler) banners(c *gin.Context) {
 func readSize(c *gin.Context, key, defaultSize string, maxSize int) (int, bool) {
 	value, err := strconv.Atoi(c.DefaultQuery(key, defaultSize))
 	if err != nil || value < 1 || value > maxSize {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return 0, false
 	}
 	return value, true
@@ -87,13 +85,13 @@ func readExclusions(raw string) (map[int64]bool, error) {
 	}
 	parts := strings.Split(raw, ",")
 	if len(parts) > maxExcludedIDs {
-		return nil, errcode.InvalidParams
+		return nil, httptransport.ErrInvalidParams
 	}
 	ids := make(map[int64]bool, len(parts))
 	for _, part := range parts {
 		id, err := strconv.ParseInt(part, 10, 64)
 		if err != nil || id <= 0 {
-			return nil, errcode.InvalidParams
+			return nil, httptransport.ErrInvalidParams
 		}
 		ids[id] = true
 	}
@@ -102,14 +100,8 @@ func readExclusions(raw string) (map[int64]bool, error) {
 
 func (h *Handler) respond(c *gin.Context, data any, err error) {
 	if err == nil {
-		response.OK(c, data)
+		httptransport.OK(c, data)
 		return
 	}
-	var code errcode.Code
-	if errors.As(err, &code) {
-		response.Fail(c, code, "")
-		return
-	}
-	h.logger.ErrorContext(c.Request.Context(), "处理推荐请求", "path", c.FullPath(), "error", err)
-	response.Fail(c, errcode.InternalError, "")
+	httptransport.ErrorWithLogger(c, h.logger, err)
 }

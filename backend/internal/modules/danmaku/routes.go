@@ -2,7 +2,7 @@ package danmaku
 
 import (
 	"github.com/gin-gonic/gin"
-	"simple_bilibili/backend/internal/middleware"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 func RegisterRoutes(router *gin.Engine, h *Handler, auth, optionalAuth, limit gin.HandlerFunc) {

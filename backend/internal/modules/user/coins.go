@@ -5,15 +5,15 @@ import (
 	"database/sql"
 	"errors"
 
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/tx"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 // CoinBalance 读取余额并识别不存在的账户。
 func (s *Service) CoinBalance(ctx context.Context, userID int64) (int, error) {
 	balance, err := s.store.coinBalance(ctx, userID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, errcode.UserNotFound
+		return 0, httptransport.ErrUserNotFound
 	}
 	return balance, err
 }
@@ -22,7 +22,7 @@ func (s *Service) CoinBalance(ctx context.Context, userID int64) (int, error) {
 func (s *Service) LockForUpdate(ctx context.Context, userID int64) error {
 	err := s.store.lockAccount(ctx, userID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return errcode.UserNotFound
+		return httptransport.ErrUserNotFound
 	}
 	return err
 }
@@ -59,7 +59,7 @@ func (s *Service) changeCoins(ctx context.Context, userID int64, delta int) (int
 		return 0, err
 	}
 	if !changed {
-		return balance, errcode.InsufficientCoins
+		return balance, httptransport.ErrInsufficientCoins
 	}
 	return balance, nil
 }

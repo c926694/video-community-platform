@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"simple_bilibili/backend/internal/infra/minio"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/media"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 // Create 在事务外准备封面与投稿元数据，事务内一次提交稿件和关联数据。
@@ -94,16 +94,16 @@ func (s *Service) Edit(ctx context.Context, authorID int64, code string, input d
 	if input.CoverURL != nil && *input.CoverURL != "" {
 		current, err := s.store.byCode(ctx, code, false)
 		if errors.Is(err, sql.ErrNoRows) {
-			return videoDetail{}, errcode.VideoNotFound
+			return videoDetail{}, httptransport.ErrVideoNotFound
 		}
 		if err != nil {
 			return videoDetail{}, err
 		}
 		if current.AuthorID != authorID {
-			return videoDetail{}, errcode.Forbidden
+			return videoDetail{}, httptransport.ErrForbidden
 		}
 		if current.Status == statusWithdrawn {
-			return videoDetail{}, errcode.InvalidVideoState
+			return videoDetail{}, httptransport.ErrInvalidVideoState
 		}
 		if *input.CoverURL == current.CoverURL {
 			input.CoverURL = nil
@@ -123,7 +123,7 @@ func (s *Service) Edit(ctx context.Context, authorID int64, code string, input d
 			return err
 		}
 		if row.Status == statusWithdrawn {
-			return errcode.InvalidVideoState
+			return httptransport.ErrInvalidVideoState
 		}
 		previous = row
 		// 更新提交的字段并核验新的分区、封面。
@@ -210,13 +210,13 @@ func (s *Service) Retry(ctx context.Context, authorID int64, code string, partID
 		}
 		p, err = s.store.partByID(ctx, row.ID, partID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return errcode.VideoPartNotFound
+			return httptransport.ErrVideoPartNotFound
 		}
 		if err != nil {
 			return err
 		}
 		if row.Status == statusWithdrawn || p.Status != partFailed {
-			return errcode.InvalidVideoState
+			return httptransport.ErrInvalidVideoState
 		}
 		now := time.Now().UTC()
 		p.Status, p.Attempt, p.JobID, p.DispatchAt = partWaiting, 0, s.ids.Next(), &now
@@ -304,13 +304,13 @@ func (s *Service) ensureCoverThumbnail(ctx context.Context, row video) (string, 
 func (s *Service) ownedVideo(ctx context.Context, authorID int64, code string) (video, error) {
 	row, err := s.store.byCode(ctx, code, true)
 	if errors.Is(err, sql.ErrNoRows) {
-		return video{}, errcode.VideoNotFound
+		return video{}, httptransport.ErrVideoNotFound
 	}
 	if err != nil {
 		return video{}, err
 	}
 	if row.AuthorID != authorID {
-		return video{}, errcode.Forbidden
+		return video{}, httptransport.ErrForbidden
 	}
 	return row, nil
 }
@@ -329,7 +329,7 @@ func (s *Service) applyMetadata(ctx context.Context, row *video, input draftInpu
 			return err
 		}
 		if !enabled {
-			return errcode.CategoryNotFound
+			return httptransport.ErrCategoryNotFound
 		}
 		row.CategoryID = input.CategoryID
 	}
@@ -352,7 +352,7 @@ func (s *Service) prepareCover(ctx context.Context, authorID int64, input *draft
 		err = media.VerifyOwnedImage(ctx, s.objects, "covers", authorID, url)
 	}
 	if errors.Is(err, media.ErrInvalidImage) {
-		return "", errcode.InvalidVideoCover
+		return "", httptransport.ErrInvalidVideoCover
 	}
 	if err != nil {
 		return "", err
@@ -403,7 +403,7 @@ func (s *Service) prepareParts(ctx context.Context, row video, inputs []partInpu
 			var found bool
 			p, found = old[item.ID]
 			if !found {
-				return nil, errcode.VideoPartNotFound
+				return nil, httptransport.ErrVideoPartNotFound
 			}
 		} else {
 			p.RawKey = uploads[item.UploadTaskID].ObjectKey

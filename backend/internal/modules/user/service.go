@@ -12,11 +12,11 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"simple_bilibili/backend/internal/infra/minio"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/jwt"
 	"simple_bilibili/backend/internal/pkg/media"
 	"simple_bilibili/backend/internal/pkg/password"
 	"simple_bilibili/backend/internal/pkg/snowflake"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type Service struct {
@@ -50,11 +50,11 @@ func (s *Service) Register(ctx context.Context, input registerInput) (authRespon
 	}
 	switch {
 	case conflicts.username:
-		return authResponse{}, errcode.UsernameExists
+		return authResponse{}, httptransport.ErrUsernameExists
 	case conflicts.email:
-		return authResponse{}, errcode.EmailExists
+		return authResponse{}, httptransport.ErrEmailExists
 	case conflicts.phone:
-		return authResponse{}, errcode.PhoneExists
+		return authResponse{}, httptransport.ErrPhoneExists
 	}
 	newAccount := account{profileResponse: profileResponse{
 		ID: s.ids.Next(), Username: input.Username, Nickname: input.Nickname,
@@ -99,7 +99,7 @@ func (s *Service) Login(ctx context.Context, input loginInput) (authResponse, er
 func (s *Service) Refresh(ctx context.Context, value string) (tokenResponse, error) {
 	claims, err := s.tokens.Parse(value, jwt.Refresh)
 	if err != nil {
-		return tokenResponse{}, errcode.InvalidRefresh
+		return tokenResponse{}, httptransport.ErrInvalidRefresh
 	}
 	pair, err := s.tokens.Issue(claims.UserID)
 	if err != nil {
@@ -110,7 +110,7 @@ func (s *Service) Refresh(ctx context.Context, value string) (tokenResponse, err
 		return tokenResponse{}, err
 	}
 	if !rotated {
-		return tokenResponse{}, errcode.InvalidRefresh
+		return tokenResponse{}, httptransport.ErrInvalidRefresh
 	}
 	return tokenData(pair), nil
 }
@@ -128,7 +128,7 @@ func (s *Service) Logout(ctx context.Context, access accessSession, refresh stri
 func (s *Service) Me(ctx context.Context, userID int64) (profileResponse, error) {
 	result, err := s.store.profileByID(ctx, userID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return profileResponse{}, errcode.UserNotFound
+		return profileResponse{}, httptransport.ErrUserNotFound
 	}
 	return result, err
 }
@@ -193,13 +193,13 @@ func (s *Service) ChangePassword(ctx context.Context, access accessSession, inpu
 		// 排他行锁保证密码比对使用本次更新前的记录。
 		oldHash, err := s.store.passwordForUpdate(ctx, access.UserID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return errcode.UserNotFound
+			return httptransport.ErrUserNotFound
 		}
 		if err != nil {
 			return err
 		}
 		// 保留损坏哈希的内部错误，错误的原密码返回业务错误码。
-		if err := checkPassword(oldHash, input.OldPassword, errcode.WrongPassword); err != nil {
+		if err := checkPassword(oldHash, input.OldPassword, httptransport.ErrWrongPassword); err != nil {
 			return err
 		}
 		hash, err := password.Hash(input.NewPassword)
@@ -217,7 +217,7 @@ func (s *Service) ChangePassword(ctx context.Context, access accessSession, inpu
 func (s *Service) PublicProfile(ctx context.Context, userID int64) (publicProfileResponse, error) {
 	result, err := s.store.publicProfileByID(ctx, userID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return publicProfileResponse{}, errcode.UserNotFound
+		return publicProfileResponse{}, httptransport.ErrUserNotFound
 	}
 	return result, err
 }
@@ -238,26 +238,26 @@ func (s *Service) startSession(ctx context.Context, p profileResponse) (authResp
 }
 
 func matchLogin(accounts []account, value string) (account, error) {
-	failure := errcode.InvalidLogin
+	failure := httptransport.ErrInvalidLogin
 	if len(accounts) > 0 && accounts[0].Status != statusActive {
-		failure = errcode.AccountBanned
+		failure = httptransport.ErrAccountBanned
 	}
 	for _, candidate := range accounts {
 		if candidate.Status != statusActive {
 			continue
 		}
-		err := checkPassword(candidate.PasswordHash, value, errcode.InvalidLogin)
+		err := checkPassword(candidate.PasswordHash, value, httptransport.ErrInvalidLogin)
 		if err == nil {
 			return candidate, nil
 		}
-		if !errors.Is(err, errcode.InvalidLogin) {
+		if !errors.Is(err, httptransport.ErrInvalidLogin) {
 			return account{}, err
 		}
 	}
 	return account{}, failure
 }
 
-func checkPassword(hash, value string, mismatch errcode.Code) error {
+func checkPassword(hash, value string, mismatch *httptransport.BizError) error {
 	err := password.Compare(hash, value)
 	if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
 		return mismatch

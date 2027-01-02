@@ -6,8 +6,7 @@ import (
 	"time"
 
 	"simple_bilibili/backend/internal/config"
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 type videoCacheChange struct {
@@ -21,17 +20,17 @@ type videoCacheChange struct {
 }
 
 func (s *Service) RunCacheChanges(ctx context.Context, cfg config.RocketMQ) error {
-	client, err := rocketmq.NewPullConsumer(ctx, cfg, mq.VideoCacheChangeConsumerGroup,
-		rocketmq.WithPullConsumeFromWhere(rocketmq.ConsumeFromFirstOffset), rocketmq.WithPullMetrics(s.metrics))
+	client, err := mq.NewPullConsumer(ctx, cfg, mq.VideoCacheChangeConsumerGroup,
+		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(s.metrics))
 	if err != nil {
 		return err
 	}
-	return client.RunBatch(ctx, mq.VideoCacheChangeTopic, "*", rocketmq.PullBatchConfig{
+	return client.RunBatch(ctx, mq.VideoCacheChangeTopic, "*", mq.PullBatchConfig{
 		BatchSize: 64, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
 	}, s.invalidateVideoChanges)
 }
 
-func (s *Service) invalidateVideoChanges(ctx context.Context, messages []rocketmq.Message) error {
+func (s *Service) invalidateVideoChanges(ctx context.Context, messages []mq.Message) error {
 	codes := make(map[int64]string)
 	for _, msg := range messages {
 		var event videoCacheChange

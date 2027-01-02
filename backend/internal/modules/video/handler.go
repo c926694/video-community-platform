@@ -1,7 +1,6 @@
 package video
 
 import (
-	"errors"
 	"log/slog"
 	"regexp"
 	"strconv"
@@ -11,10 +10,9 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"simple_bilibili/backend/internal/infra/sensitive"
-	"simple_bilibili/backend/internal/middleware"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/pagination"
-	"simple_bilibili/backend/internal/pkg/response"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 var videoCodePattern = regexp.MustCompile(`^BV[0-9A-Za-z]{1,30}$`)
@@ -49,7 +47,7 @@ func (h *Handler) search(c *gin.Context) {
 	}
 	filter.Keyword = strings.TrimSpace(c.Query("keyword"))
 	if filter.Keyword == "" || utf8.RuneCountInString(filter.Keyword) > 64 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	data, err := h.service.Search(c.Request.Context(), filter)
@@ -63,7 +61,7 @@ func (h *Handler) byAuthor(c *gin.Context) {
 	}
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	filter.AuthorID = id
@@ -80,7 +78,7 @@ func (h *Handler) mine(c *gin.Context) {
 	if value, present := c.GetQuery("status"); present {
 		status, err := strconv.ParseUint(value, 10, 8)
 		if err != nil || status > statusScheduled {
-			response.Fail(c, errcode.InvalidParams, "")
+			httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 			return
 		}
 		n := uint8(status)
@@ -136,7 +134,7 @@ func (h *Handler) retry(c *gin.Context) {
 	}
 	partID, err := strconv.ParseInt(c.Param("part_id"), 10, 64)
 	if err != nil || partID <= 0 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	data, err := h.service.Retry(c.Request.Context(), c.GetInt64(middleware.UserIDKey), code, partID)
@@ -145,22 +143,16 @@ func (h *Handler) retry(c *gin.Context) {
 
 func (h *Handler) respond(c *gin.Context, data any, err error) {
 	if err == nil {
-		response.OK(c, data)
+		httptransport.OK(c, data)
 		return
 	}
-	var code errcode.Code
-	if errors.As(err, &code) {
-		response.Fail(c, code, "")
-		return
-	}
-	h.logger.ErrorContext(c.Request.Context(), "处理视频请求", "path", c.FullPath(), "error", err)
-	response.Fail(c, errcode.InternalError, "")
+	httptransport.ErrorWithLogger(c, h.logger, err)
 }
 
 func codeParam(c *gin.Context) (string, bool) {
 	code := c.Param("bvid")
 	if !videoCodePattern.MatchString(code) {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return "", false
 	}
 	return code, true
@@ -171,20 +163,20 @@ func listQuery(c *gin.Context, defaultSort string, mine bool) (listFilter, bool)
 	sort := c.DefaultQuery("sort", defaultSort)
 	if sizeErr != nil || size < 1 || size > 50 ||
 		(sort != pagination.Latest && sort != pagination.Play && sort != pagination.Danmaku && sort != pagination.Hot) {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return listFilter{}, false
 	}
 	f := listFilter{Size: int(size), Sort: sort, Mine: mine}
 	cursor, err := pagination.DecodeVideoCursor(c.Query("cursor"), sort, f.scope())
 	if err != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return listFilter{}, false
 	}
 	f.Cursor = cursor
 	if value, present := c.GetQuery("category_id"); present {
 		id, err := strconv.ParseInt(value, 10, 32)
 		if err != nil || id <= 0 {
-			response.Fail(c, errcode.InvalidParams, "")
+			httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 			return listFilter{}, false
 		}
 		f.CategoryID = int32(id)
@@ -195,11 +187,11 @@ func listQuery(c *gin.Context, defaultSort string, mine bool) (listFilter, bool)
 func draftRequest(c *gin.Context, create bool) (draftInput, bool) {
 	var input draftInput
 	if err := c.ShouldBindJSON(&input); err != nil || !validateDraft(&input, create) {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return draftInput{}, false
 	}
 	if input.ScheduledPublishAt != nil && (!create || !normalizeSchedule(input.ScheduledPublishAt)) {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return draftInput{}, false
 	}
 	return input, true

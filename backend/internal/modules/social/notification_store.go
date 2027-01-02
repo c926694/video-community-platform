@@ -3,7 +3,7 @@ package social
 import (
 	"context"
 
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/pkg/tx"
 )
 

@@ -18,10 +18,10 @@ import (
 	"github.com/gorilla/websocket"
 
 	"simple_bilibili/backend/internal/config"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/modules/danmaku"
-	"simple_bilibili/backend/internal/mq"
 	"simple_bilibili/backend/internal/pkg/snowflake"
-	"simple_bilibili/backend/internal/ws"
+	ws "simple_bilibili/backend/internal/transport/websocket"
 )
 
 func TestDanmakuIntegration(t *testing.T) {

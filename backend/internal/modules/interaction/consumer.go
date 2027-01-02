@@ -8,19 +8,18 @@ import (
 
 	"simple_bilibili/backend/internal/config"
 	"simple_bilibili/backend/internal/infra/metrics"
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 func (s *Service) Run(ctx context.Context, cfg config.RocketMQ, recorder *metrics.Recorder) error {
-	history, err := rocketmq.NewPullConsumer(ctx, cfg, mq.WatchHistorySyncConsumerGroup,
-		rocketmq.WithPullConsumeFromWhere(rocketmq.ConsumeFromFirstOffset), rocketmq.WithPullMetrics(recorder))
+	history, err := mq.NewPullConsumer(ctx, cfg, mq.WatchHistorySyncConsumerGroup,
+		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(recorder))
 	if err != nil {
 		return err
 	}
 	group, ctx := errgroup.WithContext(ctx)
 	group.Go(func() error {
-		return history.RunBatch(ctx, mq.WatchHistorySyncTopic, "*", rocketmq.PullBatchConfig{
+		return history.RunBatch(ctx, mq.WatchHistorySyncTopic, "*", mq.PullBatchConfig{
 			BatchSize: 128, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
 		}, s.persistHistory)
 	})

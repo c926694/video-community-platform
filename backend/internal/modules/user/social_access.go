@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type SocialAccount struct {
@@ -18,7 +18,7 @@ type SocialAccount struct {
 func (s *Service) SocialAccount(ctx context.Context, id int64) (SocialAccount, error) {
 	row, err := s.store.socialAccount(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return row, errcode.UserNotFound
+		return row, httptransport.ErrUserNotFound
 	}
 	return row, err
 }

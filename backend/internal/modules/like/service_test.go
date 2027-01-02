@@ -12,8 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/pkg/snowflake"
 )
 
@@ -600,7 +599,7 @@ func TestConsumersIdempotentCountAndBatchRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch := []rocketmq.Message{{MsgID: "m1", Body: payload}}
+	batch := []mq.Message{{MsgID: "m1", Body: payload}}
 	if err := svc.consumeCountBatch(ctx, batch); err != nil {
 		t.Fatal(err)
 	}
@@ -615,14 +614,14 @@ func TestConsumersIdempotentCountAndBatchRecords(t *testing.T) {
 	}
 
 	// 2. 关系消费者按到达顺序折叠同一用户的点赞/取消，只保留有效点赞并删除取消点赞。
-	makeMsg := func(change mq.LikeRecordChange) rocketmq.Message {
+	makeMsg := func(change mq.LikeRecordChange) mq.Message {
 		raw, err := json.Marshal(change)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return rocketmq.Message{Body: raw}
+		return mq.Message{Body: raw}
 	}
-	recordBatch := []rocketmq.Message{
+	recordBatch := []mq.Message{
 		makeMsg(mq.LikeRecordChange{EventID: 1, BizType: BizVideo, UserID: 10, TargetID: 500, Liked: true, TimestampMs: 1000}),
 		makeMsg(mq.LikeRecordChange{EventID: 2, BizType: BizVideo, UserID: 11, TargetID: 500, Liked: true, TimestampMs: 1001}),
 		makeMsg(mq.LikeRecordChange{EventID: 3, BizType: BizVideo, UserID: 10, TargetID: 500, Liked: false, TimestampMs: 1002}),

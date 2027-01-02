@@ -7,9 +7,9 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
-	"simple_bilibili/backend/internal/mq"
-	"simple_bilibili/backend/internal/pkg/errcode"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/pkg/tx"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 const columns = "id, video_id, user_id, root_id, parent_id, reply_to_user_id, content, like_count, reply_count, is_pinned, is_up_liked, created_at"
@@ -48,7 +48,7 @@ func (s *Store) active(ctx context.Context, id int64, lock bool) (row, error) {
 	var item row
 	err := sqlx.GetContext(ctx, tx.Executor(ctx, s.db), &item, query, id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return row{}, errcode.CommentNotFound
+		return row{}, httptransport.ErrCommentNotFound
 	}
 	return item, err
 }
@@ -132,7 +132,7 @@ func (s *Store) countNewReply(ctx context.Context, id int64) error {
 	}
 	n, err := result.RowsAffected()
 	if err == nil && n == 0 {
-		return errcode.CommentNotFound
+		return httptransport.ErrCommentNotFound
 	}
 	return err
 }

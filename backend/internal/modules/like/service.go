@@ -9,8 +9,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/pkg/snowflake"
 )
 
@@ -29,7 +28,7 @@ type Service struct {
 	// store 负责 Redis ZSet 状态缓存、实时计数与双缓冲聚合。
 	store LikeStore
 	// publisher 负责向 RocketMQ 投递聚合后的计数与关系变更事件。
-	publisher *rocketmq.Producer
+	publisher *mq.Producer
 	// ids 负责生成全局递增 Snowflake ID。
 	ids *snowflake.Generator
 	// logger 是结构化日志记录器。
@@ -43,7 +42,7 @@ type Service struct {
 }
 
 // NewService 创建统一点赞业务服务实例。
-func NewService(repo Repository, store LikeStore, publisher *rocketmq.Producer, ids *snowflake.Generator, logger *slog.Logger) *Service {
+func NewService(repo Repository, store LikeStore, publisher *mq.Producer, ids *snowflake.Generator, logger *slog.Logger) *Service {
 	return &Service{
 		repo:          repo,
 		store:         store,

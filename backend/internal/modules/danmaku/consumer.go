@@ -12,20 +12,19 @@ import (
 
 	"simple_bilibili/backend/internal/config"
 	"simple_bilibili/backend/internal/infra/metrics"
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 // RunPersistence 分离批量落库和统计投递，避免投递阻塞消费确认。
 func (s *Service) RunPersistence(ctx context.Context, cfg config.RocketMQ, recorder *metrics.Recorder) error {
-	client, err := rocketmq.NewPullConsumer(ctx, cfg, mq.DanmakuPersistConsumerGroup,
-		rocketmq.WithPullConsumeFromWhere(rocketmq.ConsumeFromFirstOffset), rocketmq.WithPullMetrics(recorder))
+	client, err := mq.NewPullConsumer(ctx, cfg, mq.DanmakuPersistConsumerGroup,
+		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(recorder))
 	if err != nil {
 		return err
 	}
 	group, ctx := errgroup.WithContext(ctx)
 	group.Go(func() error {
-		return client.RunBatch(ctx, mq.DanmakuPersistTopic, "*", rocketmq.PullBatchConfig{
+		return client.RunBatch(ctx, mq.DanmakuPersistTopic, "*", mq.PullBatchConfig{
 			BatchSize: 128, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
 		}, s.persistBatch)
 	})
@@ -49,7 +48,7 @@ func (s *Service) RunPersistence(ctx context.Context, cfg config.RocketMQ, recor
 }
 
 // persistBatch 在同一事务内持久化弹幕及统计增量。
-func (s *Service) persistBatch(ctx context.Context, batch []rocketmq.Message) error {
+func (s *Service) persistBatch(ctx context.Context, batch []mq.Message) error {
 	groups := make(map[int64][]Message)
 	for _, msg := range batch {
 		var item Message
@@ -105,7 +104,7 @@ func (s *Service) flushDeltas(ctx context.Context) error {
 	}
 	for _, event := range events {
 		key := strconv.FormatInt(event.EventID, 10)
-		if _, err := s.publisher.PublishJSON(ctx, mq.VideoStatSyncTopic, event, rocketmq.WithKeys(key)); err != nil {
+		if _, err := s.publisher.PublishJSON(ctx, mq.VideoStatSyncTopic, event, mq.WithKeys(key)); err != nil {
 			return err
 		}
 		if err := s.store.removeDelta(ctx, event.EventID); err != nil {

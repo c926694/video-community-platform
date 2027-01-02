@@ -13,9 +13,8 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"simple_bilibili/backend/internal/infra/sensitive"
-	"simple_bilibili/backend/internal/middleware"
-	"simple_bilibili/backend/internal/pkg/errcode"
-	"simple_bilibili/backend/internal/pkg/response"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 var colorPattern = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
@@ -32,12 +31,12 @@ func NewHandler(service *Service, logger *slog.Logger) *Handler {
 func (h *Handler) send(c *gin.Context) {
 	var input sendRequest
 	if err := c.ShouldBindJSON(&input); err != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	validated, ok := validateSend(input)
 	if !ok {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	validated.Content = sensitive.Mask(validated.Content)
@@ -78,12 +77,12 @@ func allowedFontSize(n uint8) bool { return n == 18 || n == 25 || n == 36 }
 func (h *Handler) history(c *gin.Context) {
 	partID, err := strconv.ParseInt(c.Query("part_id"), 10, 64)
 	if err != nil || partID <= 0 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	segment, err := strconv.ParseInt(c.DefaultQuery("segment", "0"), 10, 64)
 	if err != nil || segment < 0 || segment > math.MaxInt64/segmentDurationMS-1 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	data, err := h.service.History(c.Request.Context(), c.Param("bvid"), partID, segment)
@@ -92,7 +91,7 @@ func (h *Handler) history(c *gin.Context) {
 
 func (h *Handler) connect(c *gin.Context) {
 	id, err := h.service.videos.PublishedVideoID(c.Request.Context(), c.Param("bvid"))
-	if errors.Is(err, errcode.VideoNotFound) {
+	if errors.Is(err, httptransport.ErrVideoNotFound) {
 		c.Status(http.StatusNotFound)
 		return
 	}
@@ -106,14 +105,8 @@ func (h *Handler) connect(c *gin.Context) {
 
 func (h *Handler) respond(c *gin.Context, data any, err error) {
 	if err == nil {
-		response.OK(c, data)
+		httptransport.OK(c, data)
 		return
 	}
-	var code errcode.Code
-	if errors.As(err, &code) {
-		response.Fail(c, code, "")
-		return
-	}
-	h.logger.ErrorContext(c.Request.Context(), "处理弹幕请求", "path", c.FullPath(), "error", err)
-	response.Fail(c, errcode.InternalError, "")
+	httptransport.ErrorWithLogger(c, h.logger, err)
 }

@@ -9,7 +9,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"simple_bilibili/backend/internal/infra/minio"
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 const (
@@ -92,7 +92,7 @@ func (s *Service) inspectTasks(ctx context.Context, state int, cutoff time.Time)
 					err = s.finishAbort(ctx, &row)
 				}
 			}
-			if err != nil && !errors.Is(err, errcode.InvalidUploadState) {
+			if err != nil && !errors.Is(err, httptransport.ErrInvalidUploadState) {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}

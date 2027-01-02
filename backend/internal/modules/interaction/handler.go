@@ -1,7 +1,6 @@
 package interaction
 
 import (
-	"errors"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -11,9 +10,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"simple_bilibili/backend/internal/middleware"
-	"simple_bilibili/backend/internal/pkg/errcode"
-	"simple_bilibili/backend/internal/pkg/response"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 type Handler struct {
@@ -25,7 +23,7 @@ func NewHandler(service *Service, logger *slog.Logger) *Handler {
 	return &Handler{service: service, logger: logger}
 }
 func identity(c *gin.Context) int64 { return c.GetInt64(middleware.UserIDKey) }
-func invalid(c *gin.Context)        { response.Fail(c, errcode.InvalidParams, "") }
+func invalid(c *gin.Context)        { httptransport.Fail(c, httptransport.CodeInvalidParams, "") }
 
 func (h *Handler) state(c *gin.Context) {
 	result, err := h.service.State(c.Request.Context(), identity(c), c.Param("bvid"))
@@ -226,14 +224,8 @@ func parsePage(c *gin.Context) (page, bool) {
 }
 func (h *Handler) respond(c *gin.Context, data any, err error) {
 	if err == nil {
-		response.OK(c, data)
+		httptransport.OK(c, data)
 		return
 	}
-	var code errcode.Code
-	if errors.As(err, &code) {
-		response.Fail(c, code, "")
-		return
-	}
-	h.logger.ErrorContext(c.Request.Context(), "处理视频互动", "path", c.FullPath(), "error", err)
-	response.Fail(c, errcode.InternalError, "")
+	httptransport.ErrorWithLogger(c, h.logger, err)
 }

@@ -12,8 +12,8 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"simple_bilibili/backend/internal/modules/like"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/pagination"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 func (s *Service) Categories(ctx context.Context) ([]categoryListing, error) {
@@ -255,7 +255,7 @@ func (s *Service) DetailByCode(ctx context.Context, code string, viewer int64) (
 			return s.buildDetail(ctx, row)
 		}
 	}
-	return videoDetail{}, errcode.VideoNotFound
+	return videoDetail{}, httptransport.ErrVideoNotFound
 }
 
 // 限制不同编号的并发回源，避免过滤器重建或 Redis 故障时耗尽数据库连接池。
@@ -281,7 +281,7 @@ func (s *Service) publicDetail(ctx context.Context, code string) (*videoDetail, 
 	cacheAvailable := errors.Is(cacheErr, redis.Nil)
 	if cacheAvailable && s.store.definitelyMissing(ctx, code) {
 		// 直接结束，包括登录请求。普通空缓存仍需单独核验作者权限。
-		return nil, errcode.VideoNotFound
+		return nil, httptransport.ErrVideoNotFound
 	}
 	if err := s.acquireDetailOrigin(ctx); err != nil {
 		return nil, err

@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"simple_bilibili/backend/internal/modules/user"
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type PrivateMessage struct {
@@ -56,14 +56,14 @@ func (row privateConversation) participant(userID int64) (peer, readID int64, ok
 
 func (s *Service) sendPrivate(ctx context.Context, sender int64, input privateSend) (PrivateMessage, error) {
 	if sender == input.RecipientID {
-		return PrivateMessage{}, errcode.InvalidParams
+		return PrivateMessage{}, httptransport.ErrInvalidParams
 	}
 	relation, err := s.FollowStatus(ctx, sender, input.RecipientID)
 	if err != nil {
 		return PrivateMessage{}, err
 	}
 	if !relation.Mutual {
-		return PrivateMessage{}, errcode.Forbidden
+		return PrivateMessage{}, httptransport.ErrForbidden
 	}
 	var message PrivateMessage
 	var inserted bool
@@ -144,13 +144,13 @@ func (s *Service) privateConversations(ctx context.Context, userID, cursor int64
 func (s *Service) privateConversationForUser(ctx context.Context, userID, id int64) (privateConversation, error) {
 	row, err := s.store.privateConversation(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return row, errcode.NotFound
+		return row, httptransport.ErrNotFound
 	}
 	if err != nil {
 		return row, err
 	}
 	if _, _, ok := row.participant(userID); !ok {
-		return row, errcode.Forbidden
+		return row, httptransport.ErrForbidden
 	}
 	return row, nil
 }
@@ -180,7 +180,7 @@ func (s *Service) readPrivate(ctx context.Context, userID, id, messageID int64) 
 		return privateRead{}, err
 	}
 	if !exists {
-		return privateRead{}, errcode.InvalidParams
+		return privateRead{}, httptransport.ErrInvalidParams
 	}
 	if err := s.store.advancePrivateRead(ctx, id, messageID, userID == conversation.LowerUserID); err != nil {
 		return privateRead{}, err

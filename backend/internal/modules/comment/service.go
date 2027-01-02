@@ -7,14 +7,13 @@ import (
 	"sort"
 	"time"
 
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/infra/outbox"
-	"simple_bilibili/backend/internal/infra/rocketmq"
 	"simple_bilibili/backend/internal/modules/like"
 	"simple_bilibili/backend/internal/modules/user"
 	"simple_bilibili/backend/internal/modules/video"
-	"simple_bilibili/backend/internal/mq"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/snowflake"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type Service struct {
@@ -22,14 +21,14 @@ type Service struct {
 	videos    *video.Service
 	likes     *like.Service
 	store     *Store
-	publisher *rocketmq.Producer
+	publisher *mq.Producer
 	outbox    *outbox.Store
 	ids       *snowflake.Generator
 	logger    *slog.Logger
 	wake      chan struct{}
 }
 
-func NewService(users *user.Service, videos *video.Service, likes *like.Service, store *Store, publisher *rocketmq.Producer, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
+func NewService(users *user.Service, videos *video.Service, likes *like.Service, store *Store, publisher *mq.Producer, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
 	return &Service{users: users, videos: videos, likes: likes, store: store, publisher: publisher, ids: ids, logger: logger, wake: make(chan struct{}, 1), outbox: socialOutbox}
 }
 
@@ -82,14 +81,14 @@ func (s *Service) Replies(ctx context.Context, id, viewer int64, p pagination) (
 		return replyList{}, err
 	}
 	if root.RootID != 0 {
-		return replyList{}, errcode.CommentNotFound
+		return replyList{}, httptransport.ErrCommentNotFound
 	}
 	video, err := s.videos.CommentVideoByID(ctx, root.VideoID, false)
 	if err != nil {
 		return replyList{}, err
 	}
 	if !video.Published {
-		return replyList{}, errcode.VideoNotFound
+		return replyList{}, httptransport.ErrVideoNotFound
 	}
 	rows, total, err := s.store.replies(ctx, root.ID, p)
 	if err != nil {
@@ -228,7 +227,7 @@ func (s *Service) resolveParent(ctx context.Context, videoID, parentID int64) (r
 		return row{}, err
 	}
 	if target.VideoID != videoID {
-		return row{}, errcode.CommentNotFound
+		return row{}, httptransport.ErrCommentNotFound
 	}
 	if target.RootID != 0 {
 		root, err := s.store.active(ctx, target.RootID, false)
@@ -236,7 +235,7 @@ func (s *Service) resolveParent(ctx context.Context, videoID, parentID int64) (r
 			return row{}, err
 		}
 		if root.VideoID != target.VideoID || root.RootID != 0 {
-			return row{}, errcode.CommentNotFound
+			return row{}, httptransport.ErrCommentNotFound
 		}
 	}
 	return target, nil
@@ -254,7 +253,7 @@ func (s *Service) Delete(ctx context.Context, id, userID int64) (int64, error) {
 			return err
 		}
 		if target.UserID != userID && video.AuthorID != userID {
-			return errcode.Forbidden
+			return httptransport.ErrForbidden
 		}
 		if target.RootID != 0 {
 			if err := s.store.decrementReplies(ctx, target.RootID); err != nil {
@@ -267,7 +266,7 @@ func (s *Service) Delete(ctx context.Context, id, userID int64) (int64, error) {
 			return err
 		}
 		if !deleted {
-			return errcode.CommentNotFound
+			return httptransport.ErrCommentNotFound
 		}
 		count = 1
 		if target.RootID == 0 {
@@ -297,7 +296,7 @@ func (s *Service) React(ctx context.Context, id, userID int64, kind uint8) (reac
 		return reactionResponse{}, err
 	}
 	if !published.Published {
-		return reactionResponse{}, errcode.VideoNotFound
+		return reactionResponse{}, httptransport.ErrVideoNotFound
 	}
 
 	// 2. 统一通过点赞模块切换点赞状态（点赞为 true，取消或点踩自动置 false）。
@@ -378,14 +377,14 @@ func (s *Service) Pin(ctx context.Context, id, userID int64, wanted bool) error 
 			return err
 		}
 		if video.AuthorID != userID {
-			return errcode.Forbidden
+			return httptransport.ErrForbidden
 		}
 		target, err = s.store.active(ctx, id, true)
 		if err != nil {
 			return err
 		}
 		if target.RootID != 0 {
-			return errcode.InvalidParams
+			return httptransport.ErrInvalidParams
 		}
 		if wanted {
 			if err := s.store.clearOtherPins(ctx, video.ID, id); err != nil {

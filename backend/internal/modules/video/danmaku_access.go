@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type PublishedPart struct {
@@ -28,7 +28,7 @@ func (s *Service) PublishedVideoPart(ctx context.Context, bvid string, partID in
 	}
 	row, err := s.store.partByID(ctx, videoID, partID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return PublishedPart{}, errcode.VideoPartNotFound
+		return PublishedPart{}, httptransport.ErrVideoPartNotFound
 	}
 	if err != nil {
 		return PublishedPart{}, err

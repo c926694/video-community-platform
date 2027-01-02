@@ -7,7 +7,7 @@ import (
 	"io"
 	"time"
 
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type cursorWire struct {
@@ -22,14 +22,14 @@ func readCursor(token, scope string) (*position, error) {
 	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
 	if err != nil || base64.RawURLEncoding.EncodeToString(raw) != token {
-		return nil, errcode.InvalidParams
+		return nil, httptransport.ErrInvalidParams
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	var wire cursorWire
 	if err := decoder.Decode(&wire); err != nil || wire.ID <= 0 || wire.TimeNS == nil || wire.Scope != scope ||
 		decoder.Decode(new(any)) != io.EOF {
-		return nil, errcode.InvalidParams
+		return nil, httptransport.ErrInvalidParams
 	}
 	return &position{wire.ID, time.Unix(0, *wire.TimeNS).UTC()}, nil
 }

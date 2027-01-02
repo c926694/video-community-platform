@@ -23,9 +23,9 @@ import (
 	miniogo "github.com/minio/minio-go/v7"
 
 	"simple_bilibili/backend/internal/config"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/infra/outbox"
 	"simple_bilibili/backend/internal/modules/social"
-	"simple_bilibili/backend/internal/mq"
 	"simple_bilibili/backend/internal/pkg/snowflake"
 	"simple_bilibili/backend/internal/pkg/tx"
 )

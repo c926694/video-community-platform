@@ -7,9 +7,9 @@ import (
 	"slices"
 	"time"
 
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/modules/video"
-	"simple_bilibili/backend/internal/mq"
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 func (s *Service) Folders(ctx context.Context, viewer, owner int64) ([]Folder, error) {
@@ -17,7 +17,7 @@ func (s *Service) Folders(ctx context.Context, viewer, owner int64) ([]Folder, e
 		owner = viewer
 	}
 	if owner == 0 {
-		return nil, errcode.Unauthorized
+		return nil, httptransport.ErrUnauthorized
 	}
 	if viewer == owner {
 		// 本人的收藏夹列表始终包含一个默认夹。
@@ -55,7 +55,7 @@ func (s *Service) DeleteFolder(ctx context.Context, userID, id int64) error {
 			return err
 		}
 		if folder.IsDefault {
-			return errcode.DefaultFolderProtected
+			return httptransport.ErrDefaultFolderProtected
 		}
 		videos, err := s.store.videosByFolder(ctx, id)
 		if err != nil {
@@ -69,7 +69,7 @@ func (s *Service) DeleteFolder(ctx context.Context, userID, id int64) error {
 			return err
 		}
 		if !deleted {
-			return errcode.FavoriteFolderNotFound
+			return httptransport.ErrFavoriteFolderNotFound
 		}
 		// 只统计已从该用户所有收藏夹中删除的视频。
 		left, err := s.store.stillFavorited(ctx, userID, videos)
@@ -90,13 +90,13 @@ func (s *Service) DeleteFolder(ctx context.Context, userID, id int64) error {
 func (s *Service) FolderVideos(ctx context.Context, viewer, id int64, p page) (folderVideos, error) {
 	folder, err := s.store.folder(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return folderVideos{}, errcode.FavoriteFolderNotFound
+		return folderVideos{}, httptransport.ErrFavoriteFolderNotFound
 	}
 	if err != nil {
 		return folderVideos{}, err
 	}
 	if !folder.IsPublic && folder.UserID != viewer {
-		return folderVideos{}, errcode.Forbidden
+		return folderVideos{}, httptransport.ErrForbidden
 	}
 	ids, err := s.store.videosByFolder(ctx, id)
 	if err != nil {
@@ -159,11 +159,11 @@ func (s *Service) SetFavorites(ctx context.Context, userID int64, bvid string, t
 			return err
 		}
 		if len(folders) != len(target) {
-			return errcode.FavoriteFolderNotFound
+			return httptransport.ErrFavoriteFolderNotFound
 		}
 		for _, folder := range folders {
 			if folder.UserID != userID {
-				return errcode.Forbidden
+				return httptransport.ErrForbidden
 			}
 		}
 		// 一次提交该用户对本视频的收藏夹差异及计数。
@@ -240,7 +240,7 @@ func (s *Service) addFavorite(ctx context.Context, userID, videoID, folderID int
 	}
 	changed, err := s.store.changeFolderCount(ctx, folderID, 1)
 	if err == nil && !changed {
-		return errcode.FavoriteFolderNotFound
+		return httptransport.ErrFavoriteFolderNotFound
 	}
 	return err
 }
@@ -257,13 +257,13 @@ func (s *Service) ensureDefault(ctx context.Context, userID int64) (int64, error
 func (s *Service) ownedFolder(ctx context.Context, userID, id int64) (Folder, error) {
 	row, err := s.store.folder(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Folder{}, errcode.FavoriteFolderNotFound
+		return Folder{}, httptransport.ErrFavoriteFolderNotFound
 	}
 	if err != nil {
 		return Folder{}, err
 	}
 	if row.UserID != userID {
-		return Folder{}, errcode.Forbidden
+		return Folder{}, httptransport.ErrForbidden
 	}
 	return row, nil
 }

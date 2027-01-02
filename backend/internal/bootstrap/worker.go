@@ -13,10 +13,10 @@ import (
 
 	"simple_bilibili/backend/internal/infra/metrics"
 	"simple_bilibili/backend/internal/modules/like"
-	"simple_bilibili/backend/internal/pkg/errcode"
-	"simple_bilibili/backend/internal/pkg/response"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
+// RunWorker 启动 Worker 监控管理端口以及全部异步消息消费者与定时任务。
 func (a *App) RunWorker(ctx context.Context) error {
 	gin.SetMode(a.config.Mode)
 	listener, err := net.Listen("tcp", a.config.WorkerHTTPAddr)
@@ -26,6 +26,7 @@ func (a *App) RunWorker(ctx context.Context) error {
 	return a.serveWorker(ctx, listener)
 }
 
+// serveWorker 编排转码消费者、缓存预热、全部后台消费任务与管理端口的生命周期。
 func (a *App) serveWorker(ctx context.Context, listener net.Listener) (err error) {
 	if listener != nil {
 		defer listener.Close()
@@ -34,6 +35,7 @@ func (a *App) serveWorker(ctx context.Context, listener net.Listener) (err error
 	defer cancel()
 	group, runCtx := errgroup.WithContext(ctx)
 
+	// 1. 启动视频转码推消费者并预热热点视频点赞计数缓存。
 	transcoder, err := a.Modules.Video.StartConsumer(runCtx, a.messaging, a.ffmpeg)
 	if err != nil {
 		return err
@@ -46,18 +48,10 @@ func (a *App) serveWorker(ctx context.Context, listener net.Listener) (err error
 		a.logger.WarnContext(runCtx, "写入热点视频点赞计数预热缓存失败", "error", err)
 	}
 
-	group.Go(func() error { return a.Modules.Danmaku.RunPersistence(runCtx, a.messaging, a.metrics) })
-	group.Go(func() error { return a.Modules.Video.RunStatSync(runCtx, a.messaging) })
-	group.Go(func() error { return a.Modules.Video.RunPublication(runCtx, a.messaging) })
-	group.Go(func() error { return a.Modules.Video.RunDetailBloom(runCtx) })
-	group.Go(func() error { return a.Modules.Video.RunCacheChanges(runCtx, a.messaging) })
-	group.Go(func() error { return a.Modules.Like.Run(runCtx, a.messaging, a.metrics) })
-	group.Go(func() error { return a.Modules.Interaction.Run(runCtx, a.messaging, a.metrics) })
-	group.Go(func() error { return a.Modules.Comment.Run(runCtx) })
-	group.Go(func() error { return a.Modules.Social.Run(runCtx, a.messaging, a.metrics) })
-	group.Go(func() error { return a.Modules.Recommend.RunBehavior(runCtx, a.messaging) })
-	group.Go(func() error { return a.Modules.Upload.RunCleanup(runCtx, a.Modules.Video.ReferencedRawKeys) })
+	// 2. 集中注册各业务模块的异步消费者与周期后台任务。
+	a.registerConsumers(runCtx, group)
 
+	// 3. 按需挂载仅暴露 /healthz 与 /metrics 的管理端口。
 	addr := ""
 	if listener != nil {
 		addr = listener.Addr().String()
@@ -72,12 +66,7 @@ func (a *App) serveWorker(ctx context.Context, listener net.Listener) (err error
 		})
 		group.Go(func() error {
 			<-runCtx.Done()
-			shutdownCtx, stop := context.WithTimeout(context.Background(), a.config.ShutdownTimeout)
-			defer stop()
-			if err := server.Shutdown(shutdownCtx); err != nil {
-				return errors.Join(fmt.Errorf("关闭 Worker 管理服务: %w", err), server.Close())
-			}
-			return nil
+			return shutdownHTTPServer(server, a.config.ShutdownTimeout, "关闭 Worker 管理服务")
 		})
 	}
 
@@ -87,18 +76,19 @@ func (a *App) serveWorker(ctx context.Context, listener net.Listener) (err error
 	return waitErr
 }
 
+// workerRouter 构建仅暴露健康检查与 Prometheus 指标的 Worker 管理路由。
 func workerRouter(recorder *metrics.Recorder) *gin.Engine {
 	router := gin.New()
 	router.RedirectTrailingSlash = false
 	router.HandleMethodNotAllowed = true
 	router.NoRoute(func(c *gin.Context) {
-		response.Fail(c, errcode.NotFound, "")
+		httptransport.Fail(c, httptransport.CodeNotFound, "")
 	})
 	router.NoMethod(func(c *gin.Context) {
-		response.Fail(c, errcode.NotFound, "请求方法不允许")
+		httptransport.Fail(c, httptransport.CodeNotFound, "请求方法不允许")
 	})
 	router.GET("/healthz", func(c *gin.Context) {
-		response.OK(c, gin.H{"status": "ok"})
+		httptransport.OK(c, gin.H{"status": "ok"})
 	})
 	router.GET("/metrics", gin.WrapH(recorder.Handler()))
 	return router

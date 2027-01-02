@@ -17,9 +17,9 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"simple_bilibili/backend/internal/config"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/modules/recommend"
 	"simple_bilibili/backend/internal/modules/video"
-	"simple_bilibili/backend/internal/mq"
 	"simple_bilibili/backend/internal/pkg/snowflake"
 )
 

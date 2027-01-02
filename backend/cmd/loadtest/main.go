@@ -25,9 +25,9 @@ import (
 
 	"simple_bilibili/backend/internal/bootstrap"
 	"simple_bilibili/backend/internal/config"
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/infra/mysql"
 	redisinfra "simple_bilibili/backend/internal/infra/redis"
-	"simple_bilibili/backend/internal/mq"
 	"simple_bilibili/backend/internal/pkg/jwt"
 )
 
@@ -148,7 +148,7 @@ func execute(ctx context.Context, path, output string) (err error) {
 	} else {
 		go func() { workerDone <- app.RunWorker(apiCtx); cancel() }()
 	}
-	go func() { done <- app.RunAPI(apiCtx); cancel() }()
+	go func() { done <- app.RunServer(apiCtx); cancel() }()
 	defer func() {
 		cancel()
 		err = errors.Join(err, <-done, <-workerDone, app.Close())

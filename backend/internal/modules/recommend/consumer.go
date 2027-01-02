@@ -9,22 +9,21 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"simple_bilibili/backend/internal/config"
-	"simple_bilibili/backend/internal/infra/rocketmq"
-	"simple_bilibili/backend/internal/mq"
+	"simple_bilibili/backend/internal/infra/mq"
 )
 
 func (s *Service) RunBehavior(ctx context.Context, cfg config.RocketMQ) error {
-	consumer, err := rocketmq.NewPullConsumer(ctx, cfg, mq.UserBehaviorConsumerGroup,
-		rocketmq.WithPullConsumeFromWhere(rocketmq.ConsumeFromFirstOffset), rocketmq.WithPullMetrics(s.metrics))
+	consumer, err := mq.NewPullConsumer(ctx, cfg, mq.UserBehaviorConsumerGroup,
+		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(s.metrics))
 	if err != nil {
 		return err
 	}
-	return consumer.RunBatch(ctx, mq.UserBehaviorTopic, "*", rocketmq.PullBatchConfig{
+	return consumer.RunBatch(ctx, mq.UserBehaviorTopic, "*", mq.PullBatchConfig{
 		BatchSize: 128, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
 	}, s.consumeBehaviors)
 }
 
-func (s *Service) consumeBehaviors(ctx context.Context, messages []rocketmq.Message) error {
+func (s *Service) consumeBehaviors(ctx context.Context, messages []mq.Message) error {
 	batch := make([]mq.UserBehaviorEvent, 0, len(messages))
 	videoIDs := make(map[int64]struct{}, len(messages))
 	for _, message := range messages {

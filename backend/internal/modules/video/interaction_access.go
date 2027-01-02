@@ -11,7 +11,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"simple_bilibili/backend/internal/pkg/errcode"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 type PublishedVideo struct {
@@ -37,17 +37,17 @@ type PartSummary struct {
 
 func (s *Service) PublishedVideo(ctx context.Context, bvid string) (PublishedVideo, error) {
 	if !videoCodePattern.MatchString(bvid) {
-		return PublishedVideo{}, errcode.VideoNotFound
+		return PublishedVideo{}, httptransport.ErrVideoNotFound
 	}
 	row, err := s.store.byCode(ctx, bvid, false)
 	if errors.Is(err, sql.ErrNoRows) {
-		return PublishedVideo{}, errcode.VideoNotFound
+		return PublishedVideo{}, httptransport.ErrVideoNotFound
 	}
 	if err != nil {
 		return PublishedVideo{}, err
 	}
 	if row.Status != statusPublished {
-		return PublishedVideo{}, errcode.VideoNotFound
+		return PublishedVideo{}, httptransport.ErrVideoNotFound
 	}
 	return PublishedVideo{ID: row.ID, BVID: row.BVID, AuthorID: row.AuthorID, DurationSec: row.DurationSec}, nil
 }

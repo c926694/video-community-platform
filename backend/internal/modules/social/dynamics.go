@@ -9,10 +9,10 @@ import (
 	"sort"
 	"time"
 
+	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/modules/video"
-	"simple_bilibili/backend/internal/mq"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/media"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 const cleanupTopic = "cleanup_images"
@@ -29,13 +29,13 @@ func (s *Service) CreateDynamic(ctx context.Context, owner int64, input dynamicI
 	}
 	author, ok := authors[owner]
 	if !ok {
-		return DynamicItem{}, errcode.UserNotFound
+		return DynamicItem{}, httptransport.ErrUserNotFound
 	}
 	urls := make([]string, 0, len(input.ImageURLs))
 	for _, value := range input.ImageURLs {
 		public, err := media.PromoteOwnedImage(ctx, s.objects, "dynamics", owner, value)
 		if errors.Is(err, media.ErrInvalidImage) {
-			err = errcode.InvalidParams
+			err = httptransport.ErrInvalidParams
 		}
 		if err != nil {
 			return DynamicItem{}, s.discardPromotedImages(ctx, urls, err)
@@ -80,14 +80,14 @@ func (s *Service) DeleteDynamic(ctx context.Context, owner, id int64) error {
 			return err
 		}
 		if row.UserID != owner {
-			return errcode.Forbidden
+			return httptransport.ErrForbidden
 		}
 		deleted, err := s.store.deleteDynamic(ctx, id)
 		if err != nil {
 			return err
 		}
 		if !deleted {
-			return errcode.DynamicNotFound
+			return httptransport.ErrDynamicNotFound
 		}
 		if err := s.store.deleteInboxEntries(ctx, id); err != nil {
 			return err

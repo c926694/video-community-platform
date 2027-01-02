@@ -1,7 +1,6 @@
 package social
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -11,9 +10,8 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"simple_bilibili/backend/internal/infra/sensitive"
-	"simple_bilibili/backend/internal/middleware"
-	"simple_bilibili/backend/internal/pkg/errcode"
-	"simple_bilibili/backend/internal/pkg/response"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 type Handler struct {
@@ -30,7 +28,7 @@ func viewer(c *gin.Context) int64 { return c.GetInt64(middleware.UserIDKey) }
 func pathID(c *gin.Context) (int64, bool) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return 0, false
 	}
 	return id, true
@@ -40,7 +38,7 @@ func pageInput(c *gin.Context, scope string) (cursorPage, bool) {
 	size, err := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 	after, cursorErr := readCursor(c.Query("cursor"), scope)
 	if err != nil || size < 1 || size > 50 || cursorErr != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return cursorPage{}, false
 	}
 	return cursorPage{Size: size, Scope: scope, After: after}, true
@@ -55,23 +53,17 @@ func dynamicType(c *gin.Context) (uint8, bool) {
 	case "text":
 		return 2, true
 	default:
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return 0, false
 	}
 }
 
 func (h *Handler) respond(c *gin.Context, data any, err error) {
 	if err == nil {
-		response.OK(c, data)
+		httptransport.OK(c, data)
 		return
 	}
-	var code errcode.Code
-	if errors.As(err, &code) {
-		response.Fail(c, code, "")
-		return
-	}
-	h.logger.ErrorContext(c.Request.Context(), "处理社交请求", "path", c.FullPath(), "error", err)
-	response.Fail(c, errcode.InternalError, "")
+	httptransport.ErrorWithLogger(c, h.logger, err)
 }
 
 func (h *Handler) follow(wanted bool) gin.HandlerFunc {
@@ -108,19 +100,19 @@ func (h *Handler) followList(followers bool) gin.HandlerFunc {
 func (h *Handler) createDynamic(c *gin.Context) {
 	var input dynamicInput
 	if c.ShouldBindJSON(&input) != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	input.Content = strings.TrimSpace(input.Content)
 	if utf8.RuneCountInString(input.Content) > 2000 || len(input.ImageURLs) > 9 ||
 		(input.Content == "" && len(input.ImageURLs) == 0) {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	seen := make(map[string]bool, len(input.ImageURLs))
 	for _, value := range input.ImageURLs {
 		if value == "" || seen[value] {
-			response.Fail(c, errcode.InvalidParams, "")
+			httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 			return
 		}
 		seen[value] = true
@@ -146,7 +138,7 @@ func (h *Handler) feed(c *gin.Context) {
 		var err error
 		author, err = strconv.ParseInt(raw, 10, 64)
 		if err != nil || author <= 0 {
-			response.Fail(c, errcode.InvalidParams, "")
+			httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 			return
 		}
 	}
@@ -187,7 +179,7 @@ func (h *Handler) notifications(c *gin.Context) {
 		var err error
 		kind, err = strconv.ParseUint(raw, 10, 8)
 		if err != nil || kind > 4 {
-			response.Fail(c, errcode.InvalidParams, "")
+			httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 			return
 		}
 	}
@@ -203,7 +195,7 @@ func (h *Handler) notifications(c *gin.Context) {
 func (h *Handler) read(c *gin.Context) {
 	var input readInput
 	if c.ShouldBindJSON(&input) != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	count := 0
@@ -218,7 +210,7 @@ func (h *Handler) read(c *gin.Context) {
 	}
 	if count != 1 || (input.ID != nil && *input.ID <= 0) ||
 		(input.Kind != nil && (*input.Kind < 1 || *input.Kind > 4)) || (input.All != nil && !*input.All) {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	data, err := h.service.ReadNotifications(c.Request.Context(), viewer(c), input)

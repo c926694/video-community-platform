@@ -13,10 +13,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"simple_bilibili/backend/internal/middleware"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/media"
-	"simple_bilibili/backend/internal/pkg/response"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 var hashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -38,13 +37,13 @@ func NewHandler(service *Service, logger *slog.Logger) *Handler {
 func (h *Handler) imagePresign(c *gin.Context) {
 	var input imageInput
 	if err := c.ShouldBindJSON(&input); err != nil || input.FileSize <= 0 || input.FileSize > media.MaxImageSize {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	prefix := imagePrefixes[input.BizType]
 	extension := media.ImageExtension(input.ContentType)
 	if prefix == "" || extension == "" {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	data, err := h.service.ImagePresign(c.Request.Context(), c.GetInt64(middleware.UserIDKey), prefix, extension, input.ContentType)
@@ -55,13 +54,13 @@ func (h *Handler) initVideo(c *gin.Context) {
 	var input videoInput
 	if err := c.ShouldBindJSON(&input); err != nil || !hashPattern.MatchString(input.FileHash) ||
 		input.FileSize <= 0 || input.FileSize > maxVideoSize || utf8.RuneCountInString(input.FileName) > 255 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	input.extension = strings.ToLower(path.Ext(input.FileName))
 	contentType := videoMediaTypes[input.extension]
 	if contentType == "" {
-		response.Fail(c, errcode.UnsupportedVideoFormat, "")
+		httptransport.Fail(c, httptransport.CodeUnsupportedVideoFormat, "")
 		return
 	}
 	if input.ContentType == "" {
@@ -69,7 +68,7 @@ func (h *Handler) initVideo(c *gin.Context) {
 	} else {
 		value, _, err := mime.ParseMediaType(input.ContentType)
 		if err != nil {
-			response.Fail(c, errcode.InvalidParams, "")
+			httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 			return
 		}
 		input.ContentType = value
@@ -85,13 +84,13 @@ func (h *Handler) partURLs(c *gin.Context) {
 	}
 	var input partURLInput
 	if err := c.ShouldBindJSON(&input); err != nil || len(input.PartNumbers) == 0 || len(input.PartNumbers) > 20 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	seen := make(map[int]bool, len(input.PartNumbers))
 	for _, number := range input.PartNumbers {
 		if number < 1 || number > maxVideoParts || seen[number] {
-			response.Fail(c, errcode.InvalidParams, "")
+			httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 			return
 		}
 		seen[number] = true
@@ -107,13 +106,13 @@ func (h *Handler) complete(c *gin.Context) {
 	}
 	var input completeInput
 	if err := c.ShouldBindJSON(&input); (err != nil && !errors.Is(err, io.EOF)) || len(input.Parts) > maxVideoParts {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	seen := make(map[int]bool, len(input.Parts))
 	for _, part := range input.Parts {
 		if part.PartNumber < 1 || part.PartNumber > maxVideoParts || part.ETag == "" || seen[part.PartNumber] {
-			response.Fail(c, errcode.InvalidParams, "")
+			httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 			return
 		}
 		seen[part.PartNumber] = true
@@ -143,7 +142,7 @@ func (h *Handler) detail(c *gin.Context) {
 func taskID(c *gin.Context) (int64, bool) {
 	id, err := strconv.ParseInt(c.Param("task_id"), 10, 64)
 	if err != nil || id <= 0 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return 0, false
 	}
 	return id, true
@@ -151,14 +150,8 @@ func taskID(c *gin.Context) (int64, bool) {
 
 func (h *Handler) respond(c *gin.Context, data any, err error) {
 	if err == nil {
-		response.OK(c, data)
+		httptransport.OK(c, data)
 		return
 	}
-	var code errcode.Code
-	if errors.As(err, &code) {
-		response.Fail(c, code, "")
-		return
-	}
-	h.logger.ErrorContext(c.Request.Context(), "上传请求执行失败", "path", c.FullPath(), "error", err)
-	response.Fail(c, errcode.InternalError, "")
+	httptransport.ErrorWithLogger(c, h.logger, err)
 }

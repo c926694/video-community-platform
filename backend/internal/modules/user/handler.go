@@ -13,9 +13,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"simple_bilibili/backend/internal/middleware"
-	"simple_bilibili/backend/internal/pkg/errcode"
-	"simple_bilibili/backend/internal/pkg/response"
+	httptransport "simple_bilibili/backend/internal/transport/http"
+	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
 const (
@@ -38,14 +37,14 @@ func NewHandler(service *Service, logger *slog.Logger, checkin func(context.Cont
 func (h *Handler) register(c *gin.Context) {
 	var input registerInput
 	if err := c.ShouldBindJSON(&input); err != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	input.Username = strings.TrimSpace(input.Username)
 	if input.Username == "" || utf8.RuneCountInString(input.Username) > maxUsernameLength ||
 		input.Password == "" || utf8.RuneCountInString(input.Nickname) > maxNicknameLength ||
 		!validContact(input.Email, input.Phone) {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	if input.Nickname == "" {
@@ -59,12 +58,12 @@ func (h *Handler) register(c *gin.Context) {
 func (h *Handler) login(c *gin.Context) {
 	var input loginInput
 	if err := c.ShouldBindJSON(&input); err != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	input.Account = strings.TrimSpace(input.Account)
 	if input.Account == "" || input.Password == "" {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	result, err := h.service.Login(c.Request.Context(), input)
@@ -90,7 +89,7 @@ func (h *Handler) login(c *gin.Context) {
 func (h *Handler) refresh(c *gin.Context) {
 	var input refreshInput
 	if err := c.ShouldBindJSON(&input); err != nil {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	result, err := h.service.Refresh(c.Request.Context(), input.RefreshToken)
@@ -100,7 +99,7 @@ func (h *Handler) refresh(c *gin.Context) {
 func (h *Handler) logout(c *gin.Context) {
 	var input refreshInput
 	if err := c.ShouldBindJSON(&input); err != nil && !errors.Is(err, io.EOF) {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	err := h.service.Logout(c.Request.Context(), currentAccess(c), input.RefreshToken)
@@ -123,7 +122,7 @@ func (h *Handler) updateProfile(c *gin.Context) {
 	if err := c.ShouldBindJSON(&input); err != nil || input.Nickname == "" ||
 		utf8.RuneCountInString(input.Nickname) > maxNicknameLength || utf8.RuneCountInString(input.Bio) > 200 ||
 		!validAvatar(input.AvatarURL) || !validContact(input.Email, input.Phone) {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	if input.AvatarURL == "" {
@@ -138,7 +137,7 @@ func (h *Handler) changePassword(c *gin.Context) {
 	var input passwordInput
 	if err := c.ShouldBindJSON(&input); err != nil || input.OldPassword == "" ||
 		input.NewPassword == "" || input.OldPassword == input.NewPassword {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	err := h.service.ChangePassword(c.Request.Context(), currentAccess(c), input)
@@ -148,7 +147,7 @@ func (h *Handler) changePassword(c *gin.Context) {
 func (h *Handler) publicProfile(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
-		response.Fail(c, errcode.InvalidParams, "")
+		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
 		return
 	}
 	result, err := h.service.PublicProfile(c.Request.Context(), id)
@@ -157,16 +156,10 @@ func (h *Handler) publicProfile(c *gin.Context) {
 
 func (h *Handler) respond(c *gin.Context, result any, err error) {
 	if err == nil {
-		response.OK(c, result)
+		httptransport.OK(c, result)
 		return
 	}
-	var code errcode.Code
-	if errors.As(err, &code) {
-		response.Fail(c, code, "")
-		return
-	}
-	h.logger.ErrorContext(c.Request.Context(), "用户请求执行失败", "path", c.FullPath(), "error", err)
-	response.Fail(c, errcode.InternalError, "")
+	httptransport.ErrorWithLogger(c, h.logger, err)
 }
 
 func currentAccess(c *gin.Context) accessSession {

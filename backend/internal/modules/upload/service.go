@@ -13,8 +13,8 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"simple_bilibili/backend/internal/infra/minio"
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/snowflake"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 const (
@@ -190,12 +190,12 @@ func (s *Service) PartURLs(ctx context.Context, userID, taskID int64, numbers []
 		return partURLResponse{}, err
 	}
 	if record.Status != statusUploading {
-		return partURLResponse{}, errcode.InvalidUploadState
+		return partURLResponse{}, httptransport.ErrInvalidUploadState
 	}
 	result := partURLResponse{URLs: make([]partURL, 0, len(numbers)), ExpiresIn: int(partExpiry.Seconds())}
 	for _, number := range numbers {
 		if number > record.TotalChunks {
-			return partURLResponse{}, errcode.InvalidParams
+			return partURLResponse{}, httptransport.ErrInvalidParams
 		}
 		url, err := s.objects.PresignUploadPart(ctx, record.ObjectKey, *record.UploadID, number, partExpiry)
 		if err != nil {
@@ -225,7 +225,7 @@ func (s *Service) Complete(ctx context.Context, userID, taskID int64, submitted 
 		}
 	}
 	if record.Status != statusCompleted && record.Status != statusMerging {
-		return completeResponse{}, errcode.InvalidUploadState
+		return completeResponse{}, httptransport.ErrInvalidUploadState
 	}
 	return completeResponse{TaskID: record.ID, ObjectKey: record.ObjectKey, Status: record.Status}, nil
 }
@@ -243,7 +243,7 @@ func (s *Service) move(ctx context.Context, record *task, to int, cutoff time.Ti
 		}
 		*record = current
 		if current.Status != to || to == statusMerging || to == statusCanceling {
-			return errcode.InvalidUploadState
+			return httptransport.ErrInvalidUploadState
 		}
 	}
 	record.Status = to
@@ -266,13 +266,13 @@ func (s *Service) startMerge(ctx context.Context, record *task, submitted []subm
 		}
 		info, statErr := s.objects.StatObject(ctx, record.ObjectKey)
 		if errors.Is(statErr, minio.ErrObjectNotFound) {
-			return errcode.InvalidUploadState
+			return httptransport.ErrInvalidUploadState
 		}
 		if statErr != nil {
 			return statErr
 		}
 		if info.Size != record.FileSize {
-			return errcode.InvalidUploadParts
+			return httptransport.ErrInvalidUploadParts
 		}
 		return s.move(ctx, record, statusCompleted, time.Time{})
 	}
@@ -285,7 +285,7 @@ func (s *Service) startMerge(ctx context.Context, record *task, submitted []subm
 	}
 	// 2. 合并、取消与清理只有一个能从上传中转出。
 	if err := s.move(ctx, record, statusMerging, time.Time{}); err != nil {
-		if errors.Is(err, errcode.InvalidUploadState) && (record.Status == statusMerging || record.Status == statusCompleted) {
+		if errors.Is(err, httptransport.ErrInvalidUploadState) && (record.Status == statusMerging || record.Status == statusCompleted) {
 			return nil
 		}
 		return err
@@ -296,7 +296,7 @@ func (s *Service) startMerge(ctx context.Context, record *task, submitted []subm
 		if resetErr := s.move(ctx, record, statusUploading, time.Time{}); resetErr != nil {
 			return resetErr
 		}
-		return errcode.InvalidUploadParts
+		return httptransport.ErrInvalidUploadParts
 	}
 	if err != nil {
 		s.logger.WarnContext(ctx, "合并结果待核实", "task_id", record.ID, "error", err)
@@ -307,20 +307,20 @@ func (s *Service) startMerge(ctx context.Context, record *task, submitted []subm
 // validatedParts 核对对象存储中的分片编号、大小与客户端提交的 ETag。
 func validatedParts(record task, actual []minio.UploadedPart, submitted []submittedPart) ([]minio.CompletePart, error) {
 	if len(actual) != record.TotalChunks {
-		return nil, errcode.InvalidUploadParts
+		return nil, httptransport.ErrInvalidUploadParts
 	}
 	slices.SortFunc(actual, func(a, b minio.UploadedPart) int { return a.PartNumber - b.PartNumber })
 	parts := make([]minio.CompletePart, len(actual))
 	for i, part := range actual {
 		expectedSize := min(int64(record.ChunkSize), record.FileSize-int64(i)*int64(record.ChunkSize))
 		if part.PartNumber != i+1 || part.Size != expectedSize {
-			return nil, errcode.InvalidUploadParts
+			return nil, httptransport.ErrInvalidUploadParts
 		}
 		parts[i] = minio.CompletePart{PartNumber: part.PartNumber, ETag: part.ETag}
 	}
 	for _, part := range submitted {
 		if part.PartNumber > len(parts) || strings.Trim(part.ETag, "\"") != strings.Trim(parts[part.PartNumber-1].ETag, "\"") {
-			return nil, errcode.InvalidUploadParts
+			return nil, httptransport.ErrInvalidUploadParts
 		}
 	}
 	return parts, nil
@@ -349,7 +349,7 @@ func (s *Service) Abort(ctx context.Context, userID, taskID int64) error {
 // abortTask 在外部调用之前排除合并中的任务，清理与用户取消遵循同一规则。
 func (s *Service) abortTask(ctx context.Context, record task, cutoff time.Time) error {
 	if record.Status != statusUploading {
-		return errcode.InvalidUploadState
+		return httptransport.ErrInvalidUploadState
 	}
 	if err := s.move(ctx, &record, statusCanceling, cutoff); err != nil {
 		return err
@@ -366,7 +366,7 @@ func (s *Service) finishAbort(ctx context.Context, record *task) error {
 				return err
 			}
 			if record.Status != statusCanceled {
-				return errcode.InvalidUploadState
+				return httptransport.ErrInvalidUploadState
 			}
 			return nil
 		}
@@ -390,7 +390,7 @@ func (s *Service) reconcile(ctx context.Context, record *task) error {
 			if err := s.move(ctx, record, statusCanceled, time.Time{}); err != nil {
 				return err
 			}
-			return errcode.InvalidUploadParts
+			return httptransport.ErrInvalidUploadParts
 		}
 		return s.move(ctx, record, statusCompleted, time.Time{})
 	}
@@ -438,13 +438,13 @@ func (s *Service) Detail(ctx context.Context, userID, taskID int64) (detailRespo
 func (s *Service) ownedTask(ctx context.Context, userID, taskID int64) (task, error) {
 	record, err := s.store.byID(ctx, taskID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return task{}, errcode.UploadNotFound
+		return task{}, httptransport.ErrUploadNotFound
 	}
 	if err != nil {
 		return task{}, err
 	}
 	if record.UserID != userID {
-		return task{}, errcode.Forbidden
+		return task{}, httptransport.ErrForbidden
 	}
 	return record, nil
 }

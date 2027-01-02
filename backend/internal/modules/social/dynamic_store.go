@@ -8,8 +8,8 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
-	"simple_bilibili/backend/internal/pkg/errcode"
 	"simple_bilibili/backend/internal/pkg/tx"
+	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
 const dynamicColumns = "id, user_id, dynamic_type, video_id, COALESCE(content,'') AS content, image_urls, created_at"
@@ -64,7 +64,7 @@ func (s *Store) dynamic(ctx context.Context, id int64) (dynamicRow, error) {
 	var row dynamicRow
 	err := sqlx.GetContext(ctx, tx.Executor(ctx, s.db), &row, "SELECT "+dynamicColumns+" FROM dynamic_post WHERE id = ?", id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return row, errcode.DynamicNotFound
+		return row, httptransport.ErrDynamicNotFound
 	}
 	return row, err
 }
