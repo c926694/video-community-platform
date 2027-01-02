@@ -56,7 +56,7 @@ func (a *App) serveWorker(ctx context.Context, listener net.Listener) (err error
 	if listener != nil {
 		addr = listener.Addr().String()
 		server := &http.Server{
-			Handler:           workerRouter(a.metrics),
+			Handler:           NewWorkerRouter(a.metrics),
 			ReadHeaderTimeout: 5 * time.Second,
 			BaseContext:       func(net.Listener) context.Context { return runCtx },
 		}
@@ -76,8 +76,8 @@ func (a *App) serveWorker(ctx context.Context, listener net.Listener) (err error
 	return waitErr
 }
 
-// workerRouter 构建仅暴露健康检查与 Prometheus 指标的 Worker 管理路由。
-func workerRouter(recorder *metrics.Recorder) *gin.Engine {
+// NewWorkerRouter 构建仅暴露健康检查与 Prometheus 指标的 Worker 管理路由。
+func NewWorkerRouter(recorder *metrics.Recorder) *gin.Engine {
 	router := gin.New()
 	router.RedirectTrailingSlash = false
 	router.HandleMethodNotAllowed = true

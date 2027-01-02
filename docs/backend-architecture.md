@@ -77,7 +77,8 @@ flowchart LR
 | `backend/configs/config.yaml` | 本地运行配置文件（已被 `.gitignore` 忽略） |
 | `backend/migrations/` | 按四位序号递增的 MySQL 迁移脚本（`0001_xxx.up.sql`、`0001_xxx.down.sql`） |
 | `backend/scripts/` | 种子数据初始化脚本与本地联调辅助脚本 |
-| `backend/internal/` | 全部核心业务模块与内部基础设施实现 |
+| `backend/internal/` | 全部核心业务模块与内部基础设施实现（严禁包含任何 `*_test.go`） |
+| `backend/tests/` | 独立测试目录：`testutil/`（共享 `httptest` 环境与统一 HTTP 客户端）、`modules/<domain>/`（按业务域拆分的端到端 HTTP/WS 黑盒测试）、`infra/`（配置/存储/MQ/传输中间件黑盒测试）、`pkg/`（纯算法与基础包公开 API 测试） |
 
 ### 2.3 `backend/internal/` 子目录排布
 
@@ -143,8 +144,10 @@ flowchart LR
   - `60000 - 60999`：`recommend` 模块（推荐流、排行榜与搜索）
 
 ### 4.5 注释与测试规范
-- 代码标识符保持英文原名，注释使用中文，仅针对反直觉的业务约束、并发顺序要求以及 `service` 主函数内调用的小函数添加注释。
-- 单元测试文件与源码同目录（`*_test.go`），针对真实 SQL 逻辑、Redis 脚本与核心算法编写测试，不复制业务实现进测试代码。
+- 代码标识符保持英文原名，注释使用中文，为结构体、字段、公开方法、路由与关键私有逻辑提供清晰业务意图说明。
+- 全部测试统一收敛在 `backend/tests/` 独立目录（`tests/testutil/`、`tests/modules/<domain>/`、`tests/infra/`、`tests/pkg/`），`backend/internal/` 下严禁存放任何 `*_test.go` 文件。
+- 业务模块测试坚持黑盒视角（`package <domain>_test`）：通过真实 `httptest.Server` 路由、完整中间件链与真实容器（MySQL / Redis / MinIO / RocketMQ）端到端验证 HTTP/WebSocket 契约与统一 `{code, data, msg}` 响应；不为测试暴露模块私有函数或跳过 `handler -> service -> repository` 分层，不针对内部私有逻辑编写白盒单测。
+- 无独立 HTTP 路由的内部能力底座（如 `like` 模块）通过其宿主业务域（`interaction`、`comment`、`social`）的端到端 HTTP 测试一并验证。
 
 ## 5. 核心跨进程数据链路
 
@@ -225,5 +228,5 @@ flowchart LR
 | `go run ./cmd/server -config configs/config.yaml` | 在 `backend/` 下启动在线 HTTP / WebSocket 服务 |
 | `go run ./cmd/worker -config configs/config.yaml` | 在 `backend/` 下启动后台消费与定时任务进程 |
 | `go build ./...` | 编译全部后端代码 |
-| `go test -race -count=1 ./...` | 运行全量后端单元测试 |
+| `go test -race -count=1 ./tests/...` | 运行独立测试目录下的全部黑盒与基础包测试（需联调容器时附加 `BILIBILI_*_INTEGRATION=1`） |
 | `go vet ./...` | 执行 Go 静态检查 |

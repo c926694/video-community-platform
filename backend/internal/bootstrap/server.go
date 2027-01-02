@@ -44,7 +44,7 @@ func (a *App) serveServer(ctx context.Context, listener net.Listener) error {
 	defer cancel()
 	group, runCtx := errgroup.WithContext(ctx)
 
-	router, err := a.router()
+	router, err := a.Router()
 	if err != nil {
 		return err
 	}
@@ -69,9 +69,17 @@ func (a *App) serveServer(ctx context.Context, listener net.Listener) error {
 	return group.Wait()
 }
 
-// router 构建 Gin 引擎、配置可信代理并挂载全部业务模块的 HTTP 与 WebSocket 路由。
-func (a *App) router() (*gin.Engine, error) {
-	router := newRouter(a.metrics, a.logger)
+// RunAll 在同一进程内并发启动在线 API 服务与后台 Worker 消费者，供单进程集成测试与本地联调使用。
+func (a *App) RunAll(ctx context.Context, listener net.Listener) error {
+	group, runCtx := errgroup.WithContext(ctx)
+	group.Go(func() error { return a.serveServer(runCtx, listener) })
+	group.Go(func() error { return a.serveWorker(runCtx, nil) })
+	return group.Wait()
+}
+
+// Router 构建 Gin 引擎、配置可信代理并挂载全部业务模块的 HTTP 与 WebSocket 路由。
+func (a *App) Router() (*gin.Engine, error) {
+	router := NewRouter(a.metrics, a.logger)
 	if err := router.SetTrustedProxies(a.config.TrustedProxies); err != nil {
 		return nil, fmt.Errorf("配置可信代理: %w", err)
 	}
@@ -101,8 +109,8 @@ func (a *App) router() (*gin.Engine, error) {
 	return router, nil
 }
 
-// newRouter 创建挂载链路追踪、指标、访问日志、异常恢复及健康检查的基础 Gin 路由引擎。
-func newRouter(recorder *metrics.Recorder, logger *slog.Logger) *gin.Engine {
+// NewRouter 创建挂载链路追踪、指标、访问日志、异常恢复及健康检查的基础 Gin 路由引擎。
+func NewRouter(recorder *metrics.Recorder, logger *slog.Logger) *gin.Engine {
 	router := gin.New()
 	// 路径末尾的斜杠需要按未匹配路由处理，确保响应仍为 HTTP 200。
 	router.RedirectTrailingSlash = false
