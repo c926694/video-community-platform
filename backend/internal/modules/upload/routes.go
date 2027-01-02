@@ -2,12 +2,19 @@ package upload
 
 import "github.com/gin-gonic/gin"
 
+// RegisterRoutes 按路由组挂载图片直传与视频分片上传接口。
 func RegisterRoutes(router *gin.RouterGroup, h *Handler, auth, initLimit gin.HandlerFunc) {
-	group := router.Group("/uploads", auth)
-	group.POST("/image-presign", initLimit, h.imagePresign)
-	group.POST("/video/init", initLimit, h.initVideo)
-	group.POST("/video/:task_id/part-urls", h.partURLs)
-	group.POST("/video/:task_id/complete", h.complete)
-	group.POST("/video/:task_id/abort", h.abort)
-	group.GET("/video/:task_id", h.detail)
+	uploads := router.Group("/uploads", auth)
+	{
+		uploads.POST("/image-presign", initLimit, h.imagePresign)
+
+		videos := uploads.Group("/video")
+		{
+			videos.POST("/init", initLimit, h.initVideo)
+			videos.POST("/:task_id/part-urls", h.partURLs)
+			videos.POST("/:task_id/complete", h.complete)
+			videos.POST("/:task_id/abort", h.abort)
+			videos.GET("/:task_id", h.detail)
+		}
+	}
 }

@@ -31,9 +31,9 @@ func TestOperationClaimIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	store := NewStore(db)
+	repo := NewRepository(db)
 	id := time.Now().UnixNano()
-	if err := store.insert(ctx, task{ID: id, UserID: 1, FileHash: strings.Repeat("a", 64), ObjectKey: "test/claim"}); err != nil {
+	if err := repo.Insert(ctx, task{ID: id, UserID: 1, FileHash: strings.Repeat("a", 64), ObjectKey: "test/claim"}); err != nil {
 		t.Fatal(err)
 	}
 	defer db.Exec("DELETE FROM upload_task WHERE id = ?", id)
@@ -43,7 +43,7 @@ func TestOperationClaimIntegration(t *testing.T) {
 	for _, state := range []int{statusMerging, statusCanceling} {
 		go func() {
 			<-start
-			ok, err := store.transition(ctx, id, statusUploading, state, time.Time{})
+			ok, err := repo.Transition(ctx, id, statusUploading, state, time.Time{})
 			if err != nil {
 				t.Error(err)
 			}
@@ -62,11 +62,11 @@ func TestOperationClaimIntegration(t *testing.T) {
 	// 3. 模拟外部操作仍在执行，超过原来的接管时间也不能重复合并或清理。
 	db.MustExec("UPDATE upload_task SET updated_at = CURRENT_TIMESTAMP() - INTERVAL 2 DAY WHERE id=?", id)
 	for _, state := range []int{statusMerging, statusCanceling} {
-		if ok, err := store.transition(ctx, id, statusUploading, state, time.Now().Add(-24*time.Hour)); err != nil || ok {
+		if ok, err := repo.Transition(ctx, id, statusUploading, state, time.Now().Add(-24*time.Hour)); err != nil || ok {
 			t.Fatalf("未决操作被覆盖 %d: %v", state, err)
 		}
 	}
-	record, err := store.byID(ctx, id)
+	record, err := repo.FindByID(ctx, id)
 	if err != nil || record.Status != a+b {
 		t.Fatalf("原操作未保留: %+v %v", record, err)
 	}

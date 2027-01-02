@@ -124,15 +124,15 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 func NewModules(db *sqlx.DB, client *redis.Client, objects *minio.Client, publisher *mq.Producer, behavior *mq.BehaviorPublisher, tokens *jwt.Manager, ids *snowflake.Generator, appLogger *slog.Logger, hub *websocket.Hub, recorder *metrics.Recorder, uploadCfg config.Upload, socialCfg config.Social) Modules {
 	socialOutbox := outbox.NewStore(db)
 	likes := like.NewService(like.NewRepository(db), like.NewLikeStore(client), publisher, ids, appLogger)
-	users := user.NewService(user.NewStore(db, client), objects, tokens, ids, appLogger)
-	uploads := upload.NewService(upload.NewStore(db), objects, client, ids, appLogger, upload.CleanupConfig{
+	users := user.NewService(user.NewRepository(db), user.NewSessionStore(client), objects, tokens, ids, appLogger)
+	uploads := upload.NewService(upload.NewRepository(db), objects, client, ids, appLogger, upload.CleanupConfig{
 		Interval:  uploadCfg.CleanupInterval,
 		ExpireAge: uploadCfg.TaskExpireAfter,
 		BatchSize: uploadCfg.CleanupBatchSize,
 	})
 	videos := video.NewService(video.NewStore(db, client), users, uploads, objects, publisher, ids, appLogger, recorder, socialOutbox)
 	videos.SetLikes(likes)
-	comments := comment.NewService(users, videos, likes, comment.NewStore(db), publisher, ids, appLogger, socialOutbox)
+	comments := comment.NewService(users, videos, likes, comment.NewRepository(db), publisher, ids, appLogger, socialOutbox)
 	likes.SetHooks(like.DownstreamHooks{
 		ApplyCommentDeltas: comments.ApplyLikeDeltas,
 		OnRecordsPersisted: newLikeNotificationHook(videos, comments, publisher),
@@ -142,7 +142,7 @@ func NewModules(db *sqlx.DB, client *redis.Client, objects *minio.Client, publis
 		User:        users,
 		Video:       videos,
 		Upload:      uploads,
-		Danmaku:     danmaku.NewService(videos, danmaku.NewStore(db, client), hub, publisher, ids, appLogger),
+		Danmaku:     danmaku.NewService(videos, danmaku.NewRepository(db), danmaku.NewHotStore(client), client, hub, publisher, ids, appLogger),
 		Comment:     comments,
 		Like:        likes,
 		Interaction: interaction.NewService(users, videos, likes, interaction.NewStore(db, client), publisher, behavior, ids, appLogger, socialOutbox),

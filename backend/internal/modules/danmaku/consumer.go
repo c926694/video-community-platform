@@ -15,7 +15,7 @@ import (
 	"simple_bilibili/backend/internal/infra/mq"
 )
 
-// RunPersistence 分离批量落库和统计投递，避免投递阻塞消费确认。
+// RunPersistence 启动弹幕批量拉取落库消费者与独立的统计 Outbox 投递协程。
 func (s *Service) RunPersistence(ctx context.Context, cfg config.RocketMQ, recorder *metrics.Recorder) error {
 	client, err := mq.NewPullConsumer(ctx, cfg, mq.DanmakuPersistConsumerGroup,
 		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(recorder))
@@ -47,8 +47,9 @@ func (s *Service) RunPersistence(ctx context.Context, cfg config.RocketMQ, recor
 	return group.Wait()
 }
 
-// persistBatch 在同一事务内持久化弹幕及统计增量。
+// persistBatch 按视频分组批量幂等写入弹幕，并在同一事务中记录实际新增条数的统计 Outbox。
 func (s *Service) persistBatch(ctx context.Context, batch []mq.Message) error {
+	// 1. 解析并过滤无效消息，按视频 ID 分组并按 ID 升序避免死锁。
 	groups := make(map[int64][]Message)
 	for _, msg := range batch {
 		var item Message
@@ -63,17 +64,18 @@ func (s *Service) persistBatch(ctx context.Context, batch []mq.Message) error {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	err := s.store.inTransaction(ctx, func(ctx context.Context) error {
+
+	// 2. 在单事务内按组批量插入弹幕并写入实际新增条数到统计 Outbox 表。
+	err := s.repo.InTransaction(ctx, func(txCtx context.Context) error {
 		for _, id := range ids {
 			items := groups[id]
 			sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
-			// 按视频批量插入，以受影响行数记录实际新增的弹幕。
-			count, err := s.store.insertBatch(ctx, items)
+			count, err := s.repo.BatchInsert(txCtx, items)
 			if err != nil {
 				return err
 			}
 			if count > 0 {
-				if err := s.store.saveDelta(ctx, s.ids.Next(), id, count); err != nil {
+				if err := s.repo.InsertStatOutbox(txCtx, s.ids.Next(), id, count); err != nil {
 					return err
 				}
 			}
@@ -83,12 +85,13 @@ func (s *Service) persistBatch(ctx context.Context, batch []mq.Message) error {
 	if err != nil {
 		return err
 	}
-	// 事务提交后只唤醒投递协程，崩溃后定时扫描可恢复。
+
+	// 3. 事务提交后非阻塞唤醒统计投递协程，崩溃由定时扫描恢复。
 	s.wakeDelivery()
 	return nil
 }
 
-// wakeDelivery 合并通知，待发表中的增量不会合并或丢失。
+// wakeDelivery 非阻塞合并投递唤醒信号。
 func (s *Service) wakeDelivery() {
 	select {
 	case s.wake <- struct{}{}:
@@ -96,9 +99,9 @@ func (s *Service) wakeDelivery() {
 	}
 }
 
-// flushDeltas 由单个投递协程调用，发送成功后才删除待发记录。
+// flushDeltas 扫描弹幕统计 Outbox 表并投递至视频统计 Topic，Broker 确认后再删除记录。
 func (s *Service) flushDeltas(ctx context.Context) error {
-	events, err := s.store.pendingDeltas(ctx)
+	events, err := s.repo.FindPendingDeltas(ctx)
 	if err != nil {
 		return err
 	}
@@ -107,7 +110,7 @@ func (s *Service) flushDeltas(ctx context.Context) error {
 		if _, err := s.publisher.PublishJSON(ctx, mq.VideoStatSyncTopic, event, mq.WithKeys(key)); err != nil {
 			return err
 		}
-		if err := s.store.removeDelta(ctx, event.EventID); err != nil {
+		if err := s.repo.DeleteStatOutbox(ctx, event.EventID); err != nil {
 			return err
 		}
 	}
@@ -117,6 +120,7 @@ func (s *Service) flushDeltas(ctx context.Context) error {
 	return nil
 }
 
+// validEvent 校验消费到的弹幕事件字段合法性，拦截损坏或非法消息。
 func validEvent(item Message) bool {
 	return item.ID > 0 && item.VideoID > 0 && item.PartID > 0 && item.UserID > 0 && !item.CreatedAt.IsZero() &&
 		item.TimeOffsetMS >= 0 && item.TimeOffsetMS <= math.MaxInt32 && item.Content != "" && utf8.RuneCountInString(item.Content) <= 100 &&

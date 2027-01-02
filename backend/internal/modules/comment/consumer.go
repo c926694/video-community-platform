@@ -8,6 +8,7 @@ import (
 	"simple_bilibili/backend/internal/infra/mq"
 )
 
+// notify 非阻塞唤醒评论统计 Outbox 投递循环。
 func (s *Service) notify() {
 	select {
 	case s.wake <- struct{}{}:
@@ -15,6 +16,7 @@ func (s *Service) notify() {
 	}
 }
 
+// Run 周期扫描 comment_stat_outbox 并可靠投递评论统计增量至 RocketMQ，停机前执行一次排空。
 func (s *Service) Run(ctx context.Context) error {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -33,9 +35,10 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
+// flush 分批读取待发送的评论统计增量，待 Broker 确认后删除对应 Outbox 记录。
 func (s *Service) flush(ctx context.Context) error {
 	for {
-		events, err := s.store.pending(ctx)
+		events, err := s.repo.FindPendingStatOutbox(ctx)
 		if err != nil {
 			return err
 		}
@@ -45,7 +48,7 @@ func (s *Service) flush(ctx context.Context) error {
 				mq.WithKeys(strconv.FormatInt(event.EventID, 10))); err != nil {
 				return err
 			}
-			if err := s.store.confirm(ctx, event.EventID); err != nil {
+			if err := s.repo.DeleteStatOutbox(ctx, event.EventID); err != nil {
 				return err
 			}
 		}

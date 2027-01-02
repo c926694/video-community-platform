@@ -25,15 +25,18 @@ var videoMediaTypes = map[string]string{
 	".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mkv": "video/x-matroska",
 }
 
+// Handler 处理图片直传预签名与视频分片上传相关的 HTTP 请求。
 type Handler struct {
-	service *Service
-	logger  *slog.Logger
+	service *Service     // 上传业务服务
+	logger  *slog.Logger // 结构化日志器
 }
 
+// NewHandler 创建上传模块 HTTP 处理器实例。
 func NewHandler(service *Service, logger *slog.Logger) *Handler {
 	return &Handler{service: service, logger: logger}
 }
 
+// imagePresign 图片预签名直传接口：校验业务目录、图片类型和体积并签发临时上传地址。
 func (h *Handler) imagePresign(c *gin.Context) {
 	var input imageInput
 	if err := c.ShouldBindJSON(&input); err != nil || input.FileSize <= 0 || input.FileSize > media.MaxImageSize {
@@ -50,6 +53,7 @@ func (h *Handler) imagePresign(c *gin.Context) {
 	h.respond(c, data, err)
 }
 
+// initVideo 初始化视频分片上传接口：支持哈希秒传、断点续传与新建 MinIO 分片会话。
 func (h *Handler) initVideo(c *gin.Context) {
 	var input videoInput
 	if err := c.ShouldBindJSON(&input); err != nil || !hashPattern.MatchString(input.FileHash) ||
@@ -77,6 +81,7 @@ func (h *Handler) initVideo(c *gin.Context) {
 	h.respond(c, data, err)
 }
 
+// partURLs 签发分片直传地址接口：校验分片号集合并为指定上传任务批量签发 PUT 预签名 URL。
 func (h *Handler) partURLs(c *gin.Context) {
 	id, ok := taskID(c)
 	if !ok {
@@ -99,6 +104,7 @@ func (h *Handler) partURLs(c *gin.Context) {
 	h.respond(c, data, err)
 }
 
+// complete 合并视频分片接口：校验分片完整性并触发或核实 MinIO 最终对象合并。
 func (h *Handler) complete(c *gin.Context) {
 	id, ok := taskID(c)
 	if !ok {
@@ -121,6 +127,7 @@ func (h *Handler) complete(c *gin.Context) {
 	h.respond(c, data, err)
 }
 
+// abort 取消上传任务接口：终止 MinIO 分片会话并将任务标记为已取消。
 func (h *Handler) abort(c *gin.Context) {
 	id, ok := taskID(c)
 	if !ok {
@@ -130,6 +137,7 @@ func (h *Handler) abort(c *gin.Context) {
 	h.respond(c, nil, err)
 }
 
+// detail 查询上传进度接口：返回任务状态及 MinIO 已接收的分片清单。
 func (h *Handler) detail(c *gin.Context) {
 	id, ok := taskID(c)
 	if !ok {
@@ -139,6 +147,7 @@ func (h *Handler) detail(c *gin.Context) {
 	h.respond(c, data, err)
 }
 
+// taskID 解析并校验路径中的正整型上传任务 ID。
 func taskID(c *gin.Context) (int64, bool) {
 	id, err := strconv.ParseInt(c.Param("task_id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -148,6 +157,7 @@ func taskID(c *gin.Context) (int64, bool) {
 	return id, true
 }
 
+// respond 统一输出成功结果或映射业务/内部错误。
 func (h *Handler) respond(c *gin.Context, data any, err error) {
 	if err == nil {
 		httptransport.OK(c, data)

@@ -2,16 +2,24 @@ package user
 
 import "github.com/gin-gonic/gin"
 
+// RegisterRoutes 按认证与用户路由组挂载用户模块全部 HTTP 接口。
 func RegisterRoutes(router *gin.RouterGroup, h *Handler, auth, registerLimit, loginLimit gin.HandlerFunc) {
-	authRoutes := router.Group("/auth")
-	authRoutes.POST("/register", registerLimit, h.register)
-	authRoutes.POST("/login", loginLimit, h.login)
-	authRoutes.POST("/refresh", h.refresh)
-	authRoutes.POST("/logout", auth, h.logout)
+	authGroup := router.Group("/auth")
+	{
+		authGroup.POST("/register", registerLimit, h.register)
+		authGroup.POST("/login", loginLimit, h.login)
+		authGroup.POST("/refresh", h.refresh)
+		authGroup.POST("/logout", auth, h.logout)
+	}
 
 	users := router.Group("/users")
-	users.GET("/me", auth, h.me)
-	users.PUT("/me", auth, h.updateProfile)
-	users.PUT("/me/password", auth, h.changePassword)
-	users.GET("/:id", h.publicProfile)
+	{
+		me := users.Group("/me", auth)
+		{
+			me.GET("", h.me)
+			me.PUT("", h.updateProfile)
+			me.PUT("/password", h.changePassword)
+		}
+		users.GET("/:id", h.publicProfile)
+	}
 }

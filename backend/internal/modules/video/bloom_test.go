@@ -81,7 +81,7 @@ func TestBloomIntegration(t *testing.T) {
 	defer db.Exec("DELETE FROM video WHERE author_id=1")
 	db.MustExec("INSERT INTO video(id,bv_id,author_id,title,status) VALUES (1,'BVpublic',1,'public',3),(2,'BVprivate',1,'private',1)")
 	store := NewStore(db, client)
-	users := user.NewService(user.NewStore(db, client), nil, nil, nil, slog.Default())
+	users := user.NewService(user.NewRepository(db), user.NewSessionStore(client), nil, nil, nil, slog.Default())
 	svc := NewService(store, users, nil, nil, nil, nil, slog.Default(), nil, nil)
 	if store.definitelyMissing(ctx, "BVpublic") {
 		t.Fatal("未构建时误拦")

@@ -93,7 +93,7 @@ func TestLateMergeIntegration(t *testing.T) {
 	defer admin.RemoveBucket(ctx, conf.Bucket)
 	ids, err := snowflake.New(901)
 	must(err)
-	svc := NewService(NewStore(db), storage, nil, ids, slog.Default(), CleanupConfig{})
+	svc := NewService(NewRepository(db), storage, nil, ids, slog.Default(), CleanupConfig{})
 	payload := []byte("late completion")
 	input := videoInput{FileName: "test.mp4", ContentType: "video/mp4", FileHash: fmt.Sprintf("%x", sha256.Sum256(payload)), FileSize: int64(len(payload)), extension: ".mp4"}
 	init, err := svc.InitVideo(ctx, 1, input)
@@ -148,7 +148,7 @@ func TestLateMergeIntegration(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	must(svc.inspectTasks(ctx, statusMerging, time.Now().Add(time.Second)))
-	row, err := svc.store.byID(ctx, init.TaskID)
+	row, err := svc.repo.FindByID(ctx, init.TaskID)
 	must(err)
 	if row.Status != statusCompleted {
 		t.Fatal("未恢复合并成功状态", row.Status)
