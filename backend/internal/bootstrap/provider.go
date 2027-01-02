@@ -130,7 +130,20 @@ func NewModules(db *sqlx.DB, client *redis.Client, objects *minio.Client, publis
 		ExpireAge: uploadCfg.TaskExpireAfter,
 		BatchSize: uploadCfg.CleanupBatchSize,
 	})
-	videos := video.NewService(video.NewStore(db, client), users, uploads, objects, publisher, ids, appLogger, recorder, socialOutbox)
+	videos := video.NewService(
+		video.NewRepository(db),
+		video.NewBloomStore(client),
+		video.NewHotRankStore(client),
+		client,
+		users,
+		uploads,
+		objects,
+		publisher,
+		ids,
+		appLogger,
+		recorder,
+		socialOutbox,
+	)
 	videos.SetLikes(likes)
 	comments := comment.NewService(users, videos, likes, comment.NewRepository(db), publisher, ids, appLogger, socialOutbox)
 	likes.SetHooks(like.DownstreamHooks{

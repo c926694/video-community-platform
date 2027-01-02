@@ -15,12 +15,13 @@ import (
 	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
-// Create 在事务外准备封面与投稿元数据，事务内一次提交稿件和关联数据。
+// Create 在事务外准备封面与投稿元数据，在短事务内一次提交稿件、分 P、统计、标签与发件箱事件。
 func (s *Service) Create(ctx context.Context, authorID int64, input draftInput) (videoDetail, error) {
 	now := time.Now().UTC().Truncate(time.Second)
 	id := s.ids.Next()
 	row := video{ID: id, BVID: videoCode(id), AuthorID: authorID, CreatedAt: now, Status: statusTranscoding, ScheduledPublishAt: input.ScheduledPublishAt}
-	// 1. 先校验元数据、分集和封面，减少持有连接的时间。
+
+	// 1. 在事务外先校验元数据、准备分 P 与转正封面，减少数据库持锁时间。
 	if err := s.applyMetadata(ctx, &row, input); err != nil {
 		return videoDetail{}, err
 	}
@@ -36,14 +37,15 @@ func (s *Service) Create(ctx context.Context, authorID int64, input draftInput) 
 		row.CoverURL = *input.CoverURL
 	}
 	summarize(&row, parts, time.Now().UTC())
-	// 2. 预登记后将稿件、分集、统计和待投递事件一起提交。
+
+	// 2. 预登记布隆编号后在短事务内原子提交稿件、分 P、统计、发件箱与标签。
 	err = s.createRegistered(ctx, row, func(ctx context.Context) error {
 		for _, p := range parts {
-			if err := s.store.insertPart(ctx, p); err != nil {
+			if err := s.repo.InsertPart(ctx, p); err != nil {
 				return err
 			}
 		}
-		if err := s.store.insertStat(ctx, row.ID); err != nil {
+		if err := s.repo.InsertStat(ctx, row.ID); err != nil {
 			return err
 		}
 		// 复用转码结果直接发布时，同一事务记录动态和通知事件。
@@ -62,20 +64,21 @@ func (s *Service) Create(ctx context.Context, authorID int64, input draftInput) 
 		}
 		return videoDetail{}, err
 	}
-	// 数据库已保存待投递的分 P，提交后再发送消息。
+
+	// 3. 提交后生成缩略图、失效缓存并投递待转码分 P 消息。
 	return s.finishWrite(ctx, video{}, row, parts)
 }
 
-// createRegistered 限制预登记到插入的间隔，后续分集写入不占用该时间预算。
+// createRegistered 限制布隆预登记到主表插入的时间窗口，避免旧登记越过布隆重建扫描游标。
 func (s *Service) createRegistered(ctx context.Context, row video, finish func(context.Context) error) error {
 	// 1. 预登记可能多放行回滚编号，但不会把 Redis 网络等待带入持锁事务。
 	start := time.Now()
-	if err := s.store.registerCode(ctx, row.BVID); err != nil {
+	if err := s.bloom.RegisterCode(ctx, row.BVID); err != nil {
 		return err
 	}
 	// 2. 超过重建等待窗口后不得提交，避免旧一批登记越过扫描游标。
-	return s.store.inTransaction(ctx, func(ctx context.Context) error {
-		if err := s.store.insertVideo(ctx, row); err != nil {
+	return s.repo.InTransaction(ctx, func(ctx context.Context) error {
+		if err := s.repo.InsertVideo(ctx, row); err != nil {
 			return err
 		}
 		if time.Since(start) >= registrationWindow {
@@ -85,14 +88,15 @@ func (s *Service) createRegistered(ctx context.Context, row video, finish func(c
 	})
 }
 
-// Edit 在事务外处理封面，在短事务中复核归属、状态并保存变更。
+// Edit 在事务外处理封面转正，在短事务中加行锁复核归属与状态并保存元数据、分 P 及标签变更。
 func (s *Service) Edit(ctx context.Context, authorID int64, code string, input draftInput) (videoDetail, error) {
 	var previous, row video
 	var parts []part
-	// 1. 只有变更封面才需提前确认权限，避免未授权的对象操作。
+
+	// 1. 只有变更封面才需提前核验权限，避免未授权的对象操作。
 	var promotedCoverKey string
 	if input.CoverURL != nil && *input.CoverURL != "" {
-		current, err := s.store.byCode(ctx, code, false)
+		current, err := s.repo.ByCode(ctx, code, false)
 		if errors.Is(err, sql.ErrNoRows) {
 			return videoDetail{}, httptransport.ErrVideoNotFound
 		}
@@ -114,8 +118,9 @@ func (s *Service) Edit(ctx context.Context, authorID int64, code string, input d
 			}
 		}
 	}
-	// 2. 重新读取加锁后的最新稿件，保留并发转码的结果。
-	err := s.store.inTransaction(ctx, func(ctx context.Context) error {
+
+	// 2. 在短事务内加排他锁读取最新稿件并提交编辑变更，与并发转码互斥。
+	err := s.repo.InTransaction(ctx, func(ctx context.Context) error {
 		// 编辑与转码状态更新使用同一稿件行锁。
 		var err error
 		row, err = s.ownedVideo(ctx, authorID, code)
@@ -126,7 +131,6 @@ func (s *Service) Edit(ctx context.Context, authorID int64, code string, input d
 			return httptransport.ErrInvalidVideoState
 		}
 		previous = row
-		// 更新提交的字段并核验新的分区、封面。
 		if err := s.applyMetadata(ctx, &row, input); err != nil {
 			return err
 		}
@@ -142,7 +146,7 @@ func (s *Service) Edit(ctx context.Context, authorID int64, code string, input d
 			}
 			summarize(&row, parts, time.Now().UTC())
 		}
-		if err := s.store.updateVideo(ctx, row); err != nil {
+		if err := s.repo.UpdateVideo(ctx, row); err != nil {
 			return err
 		}
 		// 编辑分 P 同样可能让稿件首次发布。
@@ -150,7 +154,6 @@ func (s *Service) Edit(ctx context.Context, authorID int64, code string, input d
 			return err
 		}
 		if input.Tags != nil {
-			// 标签字段存在时按提交的列表更新关联。
 			return s.replaceTags(ctx, row.ID, *input.Tags)
 		}
 		return nil
@@ -161,20 +164,22 @@ func (s *Service) Edit(ctx context.Context, authorID int64, code string, input d
 		}
 		return videoDetail{}, err
 	}
+
+	// 3. 若旧封面不再被任何稿件引用则清理，随后失效缓存并投递新增分 P 转码任务。
 	if oldCover := previous.CoverURL; oldCover != "" && oldCover != row.CoverURL {
 		if oldKey, ok := media.PublicImageKey("covers", oldCover); ok {
-			if refs, refErr := s.store.countCoverRefs(ctx, oldCover); refErr == nil && refs == 0 {
+			if refs, refErr := s.repo.CountCoverRefs(ctx, oldCover); refErr == nil && refs == 0 {
 				s.removeCoverQuietly(ctx, oldKey, "删除旧封面失败")
 			}
 		}
 	}
-	// 完成数据库更新后失效公开详情，并发送新增分 P 的任务。
 	return s.finishWrite(ctx, previous, row, parts)
 }
 
+// Withdraw 下架作者名下指定视频稿件、清空待转码调度并失效公开列表与详情缓存。
 func (s *Service) Withdraw(ctx context.Context, authorID int64, code string) error {
 	var previous video
-	err := s.store.inTransaction(ctx, func(ctx context.Context) error {
+	err := s.repo.InTransaction(ctx, func(ctx context.Context) error {
 		// 按稿件归属加锁，提交后后台任务也不能改变下架状态。
 		row, err := s.ownedVideo(ctx, authorID, code)
 		if err != nil {
@@ -186,10 +191,10 @@ func (s *Service) Withdraw(ctx context.Context, authorID int64, code string) err
 		}
 		row.Status = statusWithdrawn
 		row.ScheduledPublishAt = nil
-		if err := s.store.updateVideoState(ctx, row); err != nil {
+		if err := s.repo.UpdateVideoState(ctx, row); err != nil {
 			return err
 		}
-		return s.store.abandonDispatch(ctx, row.ID)
+		return s.repo.AbandonDispatch(ctx, row.ID)
 	})
 	if err != nil {
 		return err
@@ -198,17 +203,18 @@ func (s *Service) Withdraw(ctx context.Context, authorID int64, code string) err
 	return s.invalidate(ctx, code, previous.ID)
 }
 
+// Retry 重置作者指定失败分 P 为待转码状态并签发新任务编号重新投递。
 func (s *Service) Retry(ctx context.Context, authorID int64, code string, partID int64) (videoDetail, error) {
 	var previous, row video
 	var p part
-	err := s.store.inTransaction(ctx, func(ctx context.Context) error {
+	err := s.repo.InTransaction(ctx, func(ctx context.Context) error {
 		// 仅作者可以重新安排本稿件中已失败的分 P。
 		var err error
 		row, err = s.ownedVideo(ctx, authorID, code)
 		if err != nil {
 			return err
 		}
-		p, err = s.store.partByID(ctx, row.ID, partID)
+		p, err = s.repo.PartByID(ctx, row.ID, partID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return httptransport.ErrVideoPartNotFound
 		}
@@ -220,14 +226,14 @@ func (s *Service) Retry(ctx context.Context, authorID int64, code string, partID
 		}
 		now := time.Now().UTC()
 		p.Status, p.Attempt, p.JobID, p.DispatchAt = partWaiting, 0, s.ids.Next(), &now
-		if err := s.store.schedulePart(ctx, p); err != nil {
+		if err := s.repo.SchedulePart(ctx, p); err != nil {
 			return err
 		}
 		previous = row
 		if row.Status != statusDraft {
 			row.Status = statusTranscoding
 		}
-		return s.store.updateVideoState(ctx, row)
+		return s.repo.UpdateVideoState(ctx, row)
 	})
 	if err != nil {
 		return videoDetail{}, err
@@ -236,7 +242,9 @@ func (s *Service) Retry(ctx context.Context, authorID int64, code string, partID
 	return s.finishWrite(ctx, previous, row, []part{p})
 }
 
+// finishWrite 在数据库写入提交后执行封面缩略图补齐、缓存失效、转码投递并返回最新详情。
 func (s *Service) finishWrite(ctx context.Context, previous, row video, parts []part) (videoDetail, error) {
+	// 1. 若稿件已有封面但尚未生成缩略图且 FFmpeg 可用，尝试补齐缩略图。
 	if row.CoverURL != "" && row.CoverThumbURL == "" && s.ffmpeg != nil {
 		if thumbURL, err := s.ensureCoverThumbnail(ctx, row); err != nil {
 			s.logger.WarnContext(ctx, "生成封面缩略图失败", "video_id", row.ID, "error", err)
@@ -244,22 +252,26 @@ func (s *Service) finishWrite(ctx context.Context, previous, row video, parts []
 			row.CoverThumbURL = thumbURL
 		}
 	}
+
+	// 2. 失效公开首屏与单条详情/摘要缓存。
 	s.invalidatePublicLists(ctx, previous, row)
 	if err := s.invalidate(ctx, row.BVID, row.ID); err != nil {
 		return videoDetail{}, err
 	}
+
+	// 3. 投递待转码分 P 任务（失败时由后台定时扫描兜底补投）。
 	for _, p := range parts {
 		if p.Status != partWaiting || p.DispatchAt == nil {
 			continue
 		}
 		if err := s.dispatch(ctx, row, p); err != nil {
-			// 投递记录仍在数据库，后台会再次投递。
 			s.logger.WarnContext(ctx, "投递稿件转码任务", "part_id", p.ID, "error", err)
 		}
 	}
 	return s.buildDetail(ctx, row)
 }
 
+// ensureCoverThumbnail 下载封面原图、生成缩略图并条件回写到视频主表。
 func (s *Service) ensureCoverThumbnail(ctx context.Context, row video) (string, error) {
 	coverKey, ok := media.PublicImageKey("covers", row.CoverURL)
 	if !ok {
@@ -292,7 +304,7 @@ func (s *Service) ensureCoverThumbnail(ctx context.Context, row video) (string, 
 		return "", err
 	}
 	thumbURL := "/storage/" + thumbKey
-	if err := s.store.setCoverThumb(ctx, row.ID, row.CoverURL, thumbURL); err != nil {
+	if err := s.repo.SetCoverThumb(ctx, row.ID, row.CoverURL, thumbURL); err != nil {
 		return "", err
 	}
 	if err := s.invalidate(ctx, row.BVID, row.ID); err != nil {
@@ -301,8 +313,9 @@ func (s *Service) ensureCoverThumbnail(ctx context.Context, row video) (string, 
 	return thumbURL, nil
 }
 
+// ownedVideo 在事务中加排他行锁查询视频并校验操作者为该稿件作者。
 func (s *Service) ownedVideo(ctx context.Context, authorID int64, code string) (video, error) {
-	row, err := s.store.byCode(ctx, code, true)
+	row, err := s.repo.ByCode(ctx, code, true)
 	if errors.Is(err, sql.ErrNoRows) {
 		return video{}, httptransport.ErrVideoNotFound
 	}
@@ -315,7 +328,7 @@ func (s *Service) ownedVideo(ctx context.Context, authorID int64, code string) (
 	return row, nil
 }
 
-// applyMetadata 仅更新输入指定的字段，封面已在事务外准备。
+// applyMetadata 仅更新入参中显式指定的标题、简介与分区，并校验分区有效。
 func (s *Service) applyMetadata(ctx context.Context, row *video, input draftInput) error {
 	if input.Title != nil {
 		row.Title = *input.Title
@@ -324,7 +337,7 @@ func (s *Service) applyMetadata(ctx context.Context, row *video, input draftInpu
 		row.Description = *input.Description
 	}
 	if input.CategoryID != nil {
-		enabled, err := s.store.categoryEnabled(ctx, *input.CategoryID)
+		enabled, err := s.repo.CategoryEnabled(ctx, *input.CategoryID)
 		if err != nil {
 			return err
 		}
@@ -333,11 +346,10 @@ func (s *Service) applyMetadata(ctx context.Context, row *video, input draftInpu
 		}
 		row.CategoryID = input.CategoryID
 	}
-
 	return nil
 }
 
-// prepareCover 校验或转存作者的封面，并返回回滚时需要清理的对象键。
+// prepareCover 校验或转存作者上传的封面，并返回回滚时需要清理的对象键。
 func (s *Service) prepareCover(ctx context.Context, authorID int64, input *draftInput) (string, error) {
 	if input.CoverURL == nil || *input.CoverURL == "" {
 		return "", nil
@@ -361,11 +373,11 @@ func (s *Service) prepareCover(ctx context.Context, authorID int64, input *draft
 	return key, nil
 }
 
-// discardUnusedCover 在提交结果不确定时先查引用，避免删除其他稿件正在使用的封面。
+// discardUnusedCover 在提交结果不确定时先核对引用数，避免误删其他稿件正在使用的封面。
 func (s *Service) discardUnusedCover(ctx context.Context, key string) {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	refs, err := s.store.countCoverRefs(cleanup, "/storage/"+key)
+	refs, err := s.repo.CountCoverRefs(cleanup, "/storage/"+key)
 	if err != nil {
 		s.logger.WarnContext(ctx, "核对封面引用失败", "error", err)
 		return
@@ -375,7 +387,7 @@ func (s *Service) discardUnusedCover(ctx context.Context, key string) {
 	}
 }
 
-// removeCoverQuietly 限时回收封面并记录异常。
+// removeCoverQuietly 限时删除 MinIO 封面对象并静默记录非缺失类异常。
 func (s *Service) removeCoverQuietly(ctx context.Context, key, msg string) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
@@ -384,6 +396,7 @@ func (s *Service) removeCoverQuietly(ctx context.Context, key, msg string) {
 	}
 }
 
+// prepareParts 校验新增上传任务、复用已有转码结果并生成待写入的分 P 切片。
 func (s *Service) prepareParts(ctx context.Context, row video, inputs []partInput, old map[int64]part) ([]part, error) {
 	var ids []int64
 	for _, item := range inputs {
@@ -407,7 +420,7 @@ func (s *Service) prepareParts(ctx context.Context, row video, inputs []partInpu
 			}
 		} else {
 			p.RawKey = uploads[item.UploadTaskID].ObjectKey
-			reused, err := s.store.reusablePart(ctx, p.RawKey)
+			reused, err := s.repo.ReusablePart(ctx, p.RawKey)
 			if err == nil {
 				p.Status, p.Duration = partSucceeded, reused.Duration
 				p.HLSMaster, p.HLS1080, p.HLS720, p.HLS480, p.HLS360 = reused.HLSMaster, reused.HLS1080, reused.HLS720, reused.HLS480, reused.HLS360
@@ -423,8 +436,9 @@ func (s *Service) prepareParts(ctx context.Context, row video, inputs []partInpu
 	return parts, nil
 }
 
+// replaceParts 在事务内重排保留分 P、插入新增分 P 并清理已移除的旧分 P。
 func (s *Service) replaceParts(ctx context.Context, row video, inputs []partInput) ([]part, error) {
-	oldParts, err := s.store.partsByVideoIDs(ctx, []int64{row.ID})
+	oldParts, err := s.repo.PartsByVideoIDs(ctx, []int64{row.ID})
 	if err != nil {
 		return nil, err
 	}
@@ -436,38 +450,39 @@ func (s *Service) replaceParts(ctx context.Context, row video, inputs []partInpu
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.movePartIndexes(ctx, row.ID); err != nil {
+	if err := s.repo.MovePartIndexes(ctx, row.ID); err != nil {
 		return nil, err
 	}
 	for _, p := range parts {
 		if _, exists := old[p.ID]; exists {
-			if err := s.store.updatePartPosition(ctx, p); err != nil {
+			if err := s.repo.UpdatePartPosition(ctx, p); err != nil {
 				return nil, err
 			}
-		} else if err := s.store.insertPart(ctx, p); err != nil {
+		} else if err := s.repo.InsertPart(ctx, p); err != nil {
 			return nil, err
 		}
 	}
-	if err := s.store.removeUnusedParts(ctx, row.ID); err != nil {
+	if err := s.repo.RemoveUnusedParts(ctx, row.ID); err != nil {
 		return nil, err
 	}
 	return parts, nil
 }
 
+// replaceTags 在事务内重置视频关联标签，自动创建不存在的新标签并去重。
 func (s *Service) replaceTags(ctx context.Context, videoID int64, tags []string) error {
-	if err := s.store.clearTags(ctx, videoID); err != nil {
+	if err := s.repo.ClearTags(ctx, videoID); err != nil {
 		return err
 	}
 	seen := make(map[int64]bool, len(tags))
 	for _, tag := range tags {
-		id, err := s.store.ensureTag(ctx, s.ids.Next(), tag)
+		id, err := s.repo.EnsureTag(ctx, s.ids.Next(), tag)
 		if err != nil {
 			return fmt.Errorf("保存稿件标签: %w", err)
 		}
 		if seen[id] {
 			continue
 		}
-		if err := s.store.linkTag(ctx, s.ids.Next(), videoID, id); err != nil {
+		if err := s.repo.LinkTag(ctx, s.ids.Next(), videoID, id); err != nil {
 			return err
 		}
 		seen[id] = true
@@ -475,6 +490,7 @@ func (s *Service) replaceTags(ctx context.Context, videoID int64, tags []string)
 	return nil
 }
 
+// videoCode 将 64 位 Snowflake 主键编码为 Base62 形式的公开 BV 编号。
 func videoCode(id int64) string {
 	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 	var buf [11]byte

@@ -7,6 +7,7 @@ import (
 	"simple_bilibili/backend/internal/infra/mq"
 )
 
+// recordSocialState 在稿件状态切换为首次发布或转码失败时，在同事务发件箱写入动态分发与系统通知事件。
 func (s *Service) recordSocialState(ctx context.Context, current, previous video) error {
 	if current.Status == previous.Status {
 		return nil

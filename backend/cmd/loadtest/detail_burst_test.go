@@ -55,7 +55,7 @@ func TestDetailEvictionBursts(t *testing.T) {
 	db.MustExec("INSERT INTO video_part(id,video_id,part_index,title,duration_sec,raw_object_key,transcode_status) VALUES (3,2,1,'test',10,'test',2)")
 	defer db.Exec("DELETE FROM video_part WHERE id=3")
 	users := user.NewService(user.NewRepository(db), user.NewSessionStore(cache), nil, nil, nil, slog.Default())
-	videos := video.NewService(video.NewStore(db, cache), users, nil, nil, nil, nil, slog.Default(), nil, nil)
+	videos := video.NewService(video.NewRepository(db), video.NewBloomStore(cache), video.NewHotRankStore(cache), cache, users, nil, nil, nil, nil, slog.Default(), nil, nil)
 	done := make(chan error, 1)
 	go func() { done <- videos.RunDetailBloom(ctx) }()
 	defer func() {

@@ -80,10 +80,11 @@ func TestBloomIntegration(t *testing.T) {
 	defer db.Exec("DELETE FROM user WHERE id=1")
 	defer db.Exec("DELETE FROM video WHERE author_id=1")
 	db.MustExec("INSERT INTO video(id,bv_id,author_id,title,status) VALUES (1,'BVpublic',1,'public',3),(2,'BVprivate',1,'private',1)")
-	store := NewStore(db, client)
+	repo := NewRepository(db)
+	bloom := NewBloomStore(client)
 	users := user.NewService(user.NewRepository(db), user.NewSessionStore(client), nil, nil, nil, slog.Default())
-	svc := NewService(store, users, nil, nil, nil, nil, slog.Default(), nil, nil)
-	if store.definitelyMissing(ctx, "BVpublic") {
+	svc := NewService(repo, bloom, NewHotRankStore(client), client, users, nil, nil, nil, nil, slog.Default(), nil, nil)
+	if bloom.DefinitelyMissing(ctx, "BVpublic") {
 		t.Fatal("未构建时误拦")
 	}
 	// 预先准备同一批不同的编号，用单连接会话统计真实 SELECT 次数。
@@ -112,7 +113,7 @@ func TestBloomIntegration(t *testing.T) {
 	}
 	before := measure()
 	must(client.Del(ctx, keys[4:]...).Err())
-	must(store.rebuildBloom(ctx))
+	must(svc.rebuildBloom(ctx))
 	after := measure()
 	t.Logf("%d distinct invalid BV codes, SELECT before=%d after=%d", len(invalid), before, after)
 	if before < 200 || after != 0 {
@@ -135,34 +136,34 @@ func TestBloomIntegration(t *testing.T) {
 	}
 	// 开始新版本，构建中登记的编号必须同时进入两个版本。
 	// 即使过滤器失效，已命中的缓存结果也不需要数据库。
-	cachedOnly := NewService(NewStore(nil, client), nil, nil, nil, nil, nil, slog.Default(), nil, nil)
+	cachedOnly := NewService(NewRepository(nil), NewBloomStore(client), NewHotRankStore(client), client, nil, nil, nil, nil, nil, slog.Default(), nil, nil)
 	if _, err := cachedOnly.DetailByCode(ctx, "BVpublic", 0); err != nil {
 		t.Fatal(err)
 	}
 	must(client.Expire(ctx, bloomLive, 10*time.Minute).Err())
-	must(store.rebuildBloom(ctx))
+	must(svc.rebuildBloom(ctx))
 	if ttl := client.TTL(ctx, bloomLive).Val(); ttl > 10*time.Minute || ttl <= 0 {
 		t.Fatal("健康位图不应周期性重建", ttl)
 	}
 	token := "1234567890abcdef"
-	must(store.bloomOwned(ctx, "rebuild", bloomBytes, token))
-	if got, err := store.bloom(ctx, "rebuild", bloomBytes, "aaaaaaaaaaaaaaaa"); err != nil || got != 0 {
+	must(bloom.RunOwned(ctx, "rebuild", bloomBytes, token))
+	if got, err := bloom.RunOp(ctx, "rebuild", bloomBytes, "aaaaaaaaaaaaaaaa"); err != nil || got != 0 {
 		t.Fatal("竞争者覆盖了租约", got, err)
 	}
-	if store.bloomOwned(ctx, "publish", bloomBytes, "aaaaaaaaaaaaaaaa") == nil {
+	if bloom.RunOwned(ctx, "publish", bloomBytes, "aaaaaaaaaaaaaaaa") == nil {
 		t.Fatal("错误令牌发布")
 	}
 	row := video{ID: 3, BVID: "BVnew", Title: "new", AuthorID: 1, CreatedAt: time.Now()}
 	finish := func(context.Context) error { return nil }
 	must(svc.createRegistered(ctx, row, finish))
-	if store.definitelyMissing(ctx, row.BVID) {
+	if bloom.DefinitelyMissing(ctx, row.BVID) {
 		t.Fatal("旧版本漏登")
 	}
 	for _, code := range []string{"BVpublic", "BVprivate"} {
-		must(store.bloomOwned(ctx, bloomPositions([]any{"batch", bloomBytes, token}, code)...))
+		must(bloom.RunOwned(ctx, bloomPositions([]any{"batch", bloomBytes, token}, code)...))
 	}
-	must(store.bloomOwned(ctx, "publish", bloomBytes, token))
-	if store.definitelyMissing(ctx, row.BVID) {
+	must(bloom.RunOwned(ctx, "publish", bloomBytes, token))
+	if bloom.DefinitelyMissing(ctx, row.BVID) {
 		t.Fatal("新版本漏登")
 	}
 	// 回滚不会产生可见数据；Bloom 误判只会触发数据库核验。
@@ -178,11 +179,11 @@ func TestBloomIntegration(t *testing.T) {
 	}
 	// 过期快照、键丢失、Redis 不可用时不能把合法编号判为不存在。
 	must(client.SetRange(ctx, bloomLive, 0, "invalid-run-id").Err())
-	if store.definitelyMissing(ctx, "BVinvalid0") {
+	if bloom.DefinitelyMissing(ctx, "BVinvalid0") {
 		t.Fatal("使用了旧快照")
 	}
 	must(client.Del(ctx, bloomLive, detailCacheKey("BVpublic")).Err())
-	if store.definitelyMissing(ctx, "BVpublic") {
+	if bloom.DefinitelyMissing(ctx, "BVpublic") {
 		t.Fatal("缺键误拦")
 	}
 	// 在首轮登记后但事务提交前开始重建。扫描必须等待在途插入，并覆盖跨页数据。
@@ -191,7 +192,7 @@ func TestBloomIntegration(t *testing.T) {
 	row.ID = 5
 	row.BVID = "BVinflight"
 	must(svc.createRegistered(ctx, row, func(txCtx context.Context) error {
-		go func() { finished <- store.rebuildBloom(ctx) }()
+		go func() { finished <- svc.rebuildBloom(ctx) }()
 		for {
 			select {
 			case err := <-finished:
@@ -213,31 +214,30 @@ func TestBloomIntegration(t *testing.T) {
 	}))
 	must(<-finished)
 	for _, code := range []string{"BVinflight", "BVseed10", "BVseed300"} {
-		if store.definitelyMissing(ctx, code) {
+		if bloom.DefinitelyMissing(ctx, code) {
 			t.Fatalf("漏登 %s", code)
 		}
 	}
 	// 已提交的直写数据可在不停用有效位图的情况下全量补入。
 	db.MustExec("INSERT INTO video(id,bv_id,author_id,title,status) VALUES (7,'BVbatch',1,'batch',3)")
 	must(svc.RebuildDetailBloom(ctx))
-	if store.definitelyMissing(ctx, "BVbatch") {
+	if bloom.DefinitelyMissing(ctx, "BVbatch") {
 		t.Fatal("主动重建漏掉已导入视频")
 	}
 	// 直接导入先提交，确认操作方能补登记，不给普通请求增加 SQL。
 	db.MustExec("INSERT INTO video(id,bv_id,author_id,title,status) VALUES (6,'BVimport',1,'import',3)")
 	must(svc.RegisterImportedCodes(ctx, "BVimport"))
-	if store.definitelyMissing(ctx, "BVimport") {
+	if bloom.DefinitelyMissing(ctx, "BVimport") {
 		t.Fatal("导入编号登记失败")
 	}
 	row.ID = 4
 	row.BVID = "BVrollback"
-	if store.definitelyMissing(ctx, "BVnew") || !store.definitelyMissing(ctx, "BVinvalid0") {
+	if bloom.DefinitelyMissing(ctx, "BVnew") || !bloom.DefinitelyMissing(ctx, "BVinvalid0") {
 		t.Fatal("重建错误")
 	}
 	closed := redis.NewClient(&redis.Options{Addr: redisAddr, DB: 15})
 	must(closed.Close())
-	offline := NewStore(db, closed)
-	fallback := NewService(offline, users, nil, nil, nil, nil, slog.Default(), nil, nil)
+	fallback := NewService(NewRepository(db), NewBloomStore(closed), NewHotRankStore(closed), closed, users, nil, nil, nil, nil, slog.Default(), nil, nil)
 	if _, err := fallback.DetailByCode(ctx, "BVpublic", 0); err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/singleflight"
 
 	"simple_bilibili/backend/internal/infra/ffmpeg"
@@ -26,26 +27,45 @@ type LikeCounter interface {
 	BatchCount(ctx context.Context, bizType uint8, targetIDs []int64) (map[int64]int64, error)
 }
 
+// Service 提供视频稿件管理、目录检索、详情缓存、转码调度与热度统计同步能力。
 type Service struct {
-	store         *Store
-	users         *user.Service
-	uploads       *upload.Service
-	likes         LikeCounter
-	objects       *minio.Client
-	publisher     *mq.Producer
-	outbox        *outbox.Store
-	ids           *snowflake.Generator
-	logger        *slog.Logger
-	metrics       *metrics.Recorder
-	ffmpeg        *ffmpeg.Client
-	workDir       string
-	detailOrigins chan struct{}
-	detailLoads   singleflight.Group
-	listLoads     singleflight.Group
+	repo          Repository           // 视频模块 MySQL 仓储
+	bloom         BloomStore           // BV 号防穿透布隆过滤器存储
+	hotRank       HotRankStore         // 视频衰减热榜 ZSet 存储
+	cache         *redis.Client        // Redis 通用缓存客户端（详情、摘要与首屏缓存）
+	users         *user.Service        // 用户领域服务（批量查询作者信息与搜索用户）
+	uploads       *upload.Service      // 上传领域服务（校验已完成分片上传任务）
+	likes         LikeCounter          // 统一点赞实时计数读取接口
+	objects       *minio.Client        // MinIO 对象存储客户端
+	publisher     *mq.Producer         // RocketMQ 事件生产者
+	outbox        *outbox.Store        // 事务发件箱存储
+	ids           *snowflake.Generator // 分布式唯一 ID 生成器
+	logger        *slog.Logger         // 结构化日志器
+	metrics       *metrics.Recorder    // Prometheus 指标记录器
+	ffmpeg        *ffmpeg.Client       // FFmpeg 转码与缩略图客户端
+	workDir       string               // 转码与缩略图临时工作目录
+	detailOrigins chan struct{}        // 详情回源并发上限信号量
+	detailLoads   singleflight.Group   // 视频详情同 BV 号回源合并控制组
+	listLoads     singleflight.Group   // 公共首屏列表同条件回源合并控制组
 }
 
-func NewService(store *Store, users *user.Service, uploads *upload.Service, objects *minio.Client, publisher *mq.Producer, ids *snowflake.Generator, logger *slog.Logger, recorder *metrics.Recorder, socialOutbox *outbox.Store) *Service {
-	return &Service{detailOrigins: make(chan struct{}, 16), store: store, users: users, uploads: uploads, objects: objects, publisher: publisher, ids: ids, logger: logger, metrics: recorder, outbox: socialOutbox}
+// NewService 创建视频模块业务服务实例。
+func NewService(repo Repository, bloom BloomStore, hotRank HotRankStore, cache *redis.Client, users *user.Service, uploads *upload.Service, objects *minio.Client, publisher *mq.Producer, ids *snowflake.Generator, logger *slog.Logger, recorder *metrics.Recorder, socialOutbox *outbox.Store) *Service {
+	return &Service{
+		detailOrigins: make(chan struct{}, 16),
+		repo:          repo,
+		bloom:         bloom,
+		hotRank:       hotRank,
+		cache:         cache,
+		users:         users,
+		uploads:       uploads,
+		objects:       objects,
+		publisher:     publisher,
+		ids:           ids,
+		logger:        logger,
+		metrics:       recorder,
+		outbox:        socialOutbox,
+	}
 }
 
 // SetLikes 注入统一点赞计数读取接口，实现视频详情与列表的实时点赞数叠加。
@@ -55,7 +75,7 @@ func (s *Service) SetLikes(likes LikeCounter) {
 
 // TopHotVideoIDs 查询热度靠前的视频 ID 列表，供 Worker 启动时预热热点视频点赞计数缓存。
 func (s *Service) TopHotVideoIDs(ctx context.Context, limit int) ([]int64, error) {
-	return s.store.topHotVideoIDs(ctx, limit)
+	return s.repo.TopHotVideoIDs(ctx, limit)
 }
 
 // overlayLikeCount 将单条视频详情的点赞数叠加为统一点赞模块的实时值。
@@ -71,21 +91,24 @@ func (s *Service) overlayLikeCount(ctx context.Context, detail *videoDetail) {
 	detail.Stat.LikeCount = count
 }
 
+// DetailsByIDs 按视频 ID 批量查询视频标题及其作者昵称信息。
 func (s *Service) DetailsByIDs(ctx context.Context, ids []int64) ([]Detail, error) {
-	videos, err := s.store.videosByIDs(ctx, ids)
+	// 1. 批量查询视频简要记录并提取去重作者 ID。
+	videos, err := s.repo.VideosBriefByIDs(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	// 同一作者可能有多个稿件，合并作者 ID 后再批量读取昵称。
 	authorIDs := uniqueAuthorIDs(videos)
+
+	// 2. 批量查询作者昵称并在内存中组装结果。
 	nicknames, err := s.users.NicknamesByIDs(ctx, authorIDs)
 	if err != nil {
 		return nil, fmt.Errorf("读取视频作者昵称: %w", err)
 	}
-	// 根据作者 ID 组装视频详情，并报告缺失的作者记录。
 	return buildDetails(videos, nicknames)
 }
 
+// uniqueAuthorIDs 从视频列表中提取去重后的作者 ID 切片。
 func uniqueAuthorIDs(videos []video) []int64 {
 	authorIDs := make([]int64, 0, len(videos))
 	seen := make(map[int64]struct{}, len(videos))
@@ -98,6 +121,7 @@ func uniqueAuthorIDs(videos []video) []int64 {
 	return authorIDs
 }
 
+// buildDetails 将视频列表与作者昵称映射组装为 Detail 切片。
 func buildDetails(videos []video, nicknames map[int64]string) ([]Detail, error) {
 	details := make([]Detail, 0, len(videos))
 	for _, row := range videos {
@@ -110,8 +134,9 @@ func buildDetails(videos []video, nicknames map[int64]string) ([]Detail, error) 
 	return details, nil
 }
 
+// PublishedIDs 过滤出给定视频 ID 中当前处于已发布状态的视频 ID 列表。
 func (s *Service) PublishedIDs(ctx context.Context, ids []int64) ([]int64, error) {
-	rows, err := s.store.videosByIDs(ctx, ids)
+	rows, err := s.repo.VideosBriefByIDs(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -124,8 +149,9 @@ func (s *Service) PublishedIDs(ctx context.Context, ids []int64) ([]int64, error
 	return published, nil
 }
 
+// AuthorsByIDs 批量查询视频 ID 到作者用户 ID 的映射表。
 func (s *Service) AuthorsByIDs(ctx context.Context, ids []int64) (map[int64]int64, error) {
-	rows, err := s.store.videosByIDs(ctx, ids)
+	rows, err := s.repo.VideosBriefByIDs(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -136,8 +162,9 @@ func (s *Service) AuthorsByIDs(ctx context.Context, ids []int64) (map[int64]int6
 	return authors, nil
 }
 
+// TitlesByIDs 批量查询视频 ID 到视频标题的映射表。
 func (s *Service) TitlesByIDs(ctx context.Context, ids []int64) (map[int64]string, error) {
-	rows, err := s.store.videosByIDs(ctx, ids)
+	rows, err := s.repo.VideosBriefByIDs(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +175,7 @@ func (s *Service) TitlesByIDs(ctx context.Context, ids []int64) (map[int64]strin
 	return titles, nil
 }
 
+// ReferencedRawKeys 查询给定原始上传对象键中仍被视频分 P 引用的集合。
 func (s *Service) ReferencedRawKeys(ctx context.Context, keys []string) (map[string]bool, error) {
-	return s.store.referencedRawKeys(ctx, keys)
+	return s.repo.ReferencedRawKeys(ctx, keys)
 }

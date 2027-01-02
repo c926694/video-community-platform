@@ -7,7 +7,7 @@
 安装并启动 Docker Desktop，或使用带 Compose 插件的 Docker Engine。以下命令在仓库根目录执行。
 
 ```bash
-docker compose -f docker/docker-compose.yml up -d --build --wait
+docker compose -f deployments/docker-compose.yml up -d --build --wait
 ```
 
 首次启动会创建 RocketMQ 业务 Topic、自动初始化 MySQL 表结构，并初始化 MinIO 存储桶。
@@ -26,11 +26,11 @@ docker compose -f docker/docker-compose.yml up -d --build --wait
 首次启用 Canal 或修改订阅密码时，在现有 MySQL 容器内配置账号。自定义密码时先导出 `CANAL_MYSQL_PASSWORD`。
 
 ```bash
-docker compose -f docker/docker-compose.yml up -d --wait mysql
-docker compose -f docker/docker-compose.yml exec -T \
+docker compose -f deployments/docker-compose.yml up -d --wait mysql
+docker compose -f deployments/docker-compose.yml exec -T \
   -e CANAL_MYSQL_PASSWORD="${CANAL_MYSQL_PASSWORD:-local_canal_password}" \
-  mysql sh -s < docker/canal/init-user.sh
-docker compose -f docker/docker-compose.yml --profile cdc up -d --build --wait
+  mysql sh -s < deployments/canal/init-user.sh
+docker compose -f deployments/docker-compose.yml --profile cdc up -d --build --wait
 ```
 
 后续启用 Canal 时，运行最后一条启动命令即可。Canal 订阅视频与分 P 的 MySQL Binlog，Worker 按事件删除对应视频的 Redis 缓存。
@@ -40,9 +40,9 @@ docker compose -f docker/docker-compose.yml --profile cdc up -d --build --wait
 以下命令用于查看容器状态、查看日志和停止服务。
 
 ```bash
-docker compose -f docker/docker-compose.yml --profile cdc ps -a
-docker compose -f docker/docker-compose.yml logs -f backend worker
-docker compose -f docker/docker-compose.yml --profile cdc down
+docker compose -f deployments/docker-compose.yml --profile cdc ps -a
+docker compose -f deployments/docker-compose.yml logs -f backend worker
+docker compose -f deployments/docker-compose.yml --profile cdc down
 ```
 
 `down` 保留 MySQL、Redis 与 MinIO 的数据卷。

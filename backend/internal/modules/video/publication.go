@@ -7,56 +7,19 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gin-gonic/gin"
-
 	"simple_bilibili/backend/internal/config"
 	"simple_bilibili/backend/internal/infra/mq"
 	httptransport "simple_bilibili/backend/internal/transport/http"
-	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
-type publicationInput struct {
-	Action string     `json:"action"`
-	At     *time.Time `json:"scheduled_publish_at"`
-}
-
-type publicationEvent struct {
-	VideoID int64     `json:"video_id,string"`
-	At      time.Time `json:"scheduled_publish_at"`
-}
-
+// normalizeSchedule 规整预约发布时间到 UTC 毫秒精度，并校验其位于未来 72 小时窗口内。
 func normalizeSchedule(at *time.Time) bool {
 	now := time.Now()
 	*at = at.UTC().Truncate(time.Millisecond)
 	return at.After(now) && at.Sub(now) <= 72*time.Hour
 }
 
-func (h *Handler) publication(c *gin.Context) {
-	code, ok := codeParam(c)
-	if !ok {
-		return
-	}
-	var input publicationInput
-	if err := c.ShouldBindJSON(&input); err != nil {
-		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
-		return
-	}
-	switch input.Action {
-	case "schedule":
-		ok = input.At != nil && normalizeSchedule(input.At)
-	case "cancel", "publish":
-		ok = input.At == nil
-	default:
-		ok = false
-	}
-	if !ok {
-		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
-		return
-	}
-	data, err := h.service.updatePublication(c.Request.Context(), c.GetInt64(middleware.UserIDKey), code, input)
-	h.respond(c, data, err)
-}
-
+// summarize 根据分 P 时长与转码状态重算稿件总时长与当前应处发布状态。
 func summarize(row *video, parts []part, now time.Time) {
 	var failed, pending bool
 	row.DurationSec = 0
@@ -84,9 +47,10 @@ func summarize(row *video, parts []part, now time.Time) {
 	}
 }
 
+// updatePublication 更新未发布稿件的预约发布计划、取消预约转草稿或立即发布状态。
 func (s *Service) updatePublication(ctx context.Context, authorID int64, code string, input publicationInput) (videoDetail, error) {
 	var previous, row video
-	err := s.store.inTransaction(ctx, func(ctx context.Context) error {
+	err := s.repo.InTransaction(ctx, func(ctx context.Context) error {
 		var err error
 		row, err = s.ownedVideo(ctx, authorID, code)
 		if err != nil {
@@ -101,7 +65,7 @@ func (s *Service) updatePublication(ctx context.Context, authorID int64, code st
 			row.Status = statusDraft
 		} else {
 			// 从草稿继续时，以已保存的分 P 转码结果决定下一状态。
-			parts, err := s.store.partsByVideoIDs(ctx, []int64{row.ID})
+			parts, err := s.repo.PartsByVideoIDs(ctx, []int64{row.ID})
 			if err != nil {
 				return err
 			}
@@ -111,7 +75,7 @@ func (s *Service) updatePublication(ctx context.Context, authorID int64, code st
 			row.Status = statusTranscoding
 			summarize(&row, parts, time.Now().UTC())
 		}
-		if err := s.store.updateVideoState(ctx, row); err != nil {
+		if err := s.repo.UpdateVideoState(ctx, row); err != nil {
 			return err
 		}
 		return s.recordPublicationChange(ctx, row, previous)
@@ -122,6 +86,7 @@ func (s *Service) updatePublication(ctx context.Context, authorID int64, code st
 	return s.finishWrite(ctx, previous, row, nil)
 }
 
+// recordPublicationChange 在事务发件箱中记录预约定时发布事件或发布/转码失败社交通知事件。
 func (s *Service) recordPublicationChange(ctx context.Context, row, previous video) error {
 	if row.Status == statusScheduled {
 		at := *row.ScheduledPublishAt
@@ -133,6 +98,7 @@ func (s *Service) recordPublicationChange(ctx context.Context, row, previous vid
 	return s.recordSocialState(ctx, row, previous)
 }
 
+// RunPublication 启动预约发布事件消费者，按预约时间自动发布到点稿件。
 func (s *Service) RunPublication(ctx context.Context, cfg config.RocketMQ) error {
 	client, err := mq.NewPullConsumer(ctx, cfg, mq.VideoPublishConsumerGroup,
 		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(s.metrics))
@@ -156,12 +122,13 @@ func (s *Service) RunPublication(ctx context.Context, cfg config.RocketMQ) error
 	})
 }
 
+// publishScheduled 在短事务内核对预约时间与状态，条件发布稿件并失效公开列表与详情缓存。
 func (s *Service) publishScheduled(ctx context.Context, event publicationEvent) error {
 	var previous, row video
 	var changed bool
-	err := s.store.inTransaction(ctx, func(ctx context.Context) error {
+	err := s.repo.InTransaction(ctx, func(ctx context.Context) error {
 		var err error
-		row, err = s.store.byID(ctx, event.VideoID, false)
+		row, err = s.repo.ByID(ctx, event.VideoID, false)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -176,7 +143,7 @@ func (s *Service) publishScheduled(ctx context.Context, event publicationEvent) 
 			return fmt.Errorf("预约发布时间尚未到达，视频 %d", event.VideoID)
 		}
 		previous = row
-		changed, err = s.store.publishScheduled(ctx, row.ID, event.At, now)
+		changed, err = s.repo.PublishScheduled(ctx, row.ID, event.At, now)
 		if err != nil || !changed {
 			return err
 		}
