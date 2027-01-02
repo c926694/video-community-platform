@@ -1,10 +1,10 @@
 package user
 
 import (
-	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/mail"
 	"regexp"
 	"strconv"
@@ -24,16 +24,15 @@ const (
 
 var phonePattern = regexp.MustCompile(`^[0-9]{7,15}$`)
 
-// Handler 处理用户认证、资料与公开主页相关的 HTTP 请求。
+// Handler 处理用户认证、资料、每日签到与公开主页相关的 HTTP 请求。
 type Handler struct {
-	service *Service                                        // 用户业务服务
-	logger  *slog.Logger                                    // 结构化日志器
-	checkin func(context.Context, int64) (bool, int, error) // 每日惰性签到回调
+	service *Service     // 用户业务服务
+	logger  *slog.Logger // 结构化日志器
 }
 
 // NewHandler 创建用户模块 HTTP 处理器实例。
-func NewHandler(service *Service, logger *slog.Logger, checkin func(context.Context, int64) (bool, int, error)) *Handler {
-	return &Handler{service: service, logger: logger, checkin: checkin}
+func NewHandler(service *Service, logger *slog.Logger) *Handler {
+	return &Handler{service: service, logger: logger}
 }
 
 // register 注册新用户接口：校验注册参数、创建账号并签发双令牌。
@@ -76,7 +75,7 @@ func (h *Handler) login(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	justCheckedIn, balance, err := h.checkin(ctx, result.User.ID)
+	justCheckedIn, balance, err := h.service.EnsureDailyCheckin(ctx, result.User.ID)
 	if err == nil && !justCheckedIn {
 		// 另一条请求可能在登录读取资料后已经发放硬币。
 		balance, err = h.service.CoinBalance(ctx, result.User.ID)
@@ -116,11 +115,28 @@ func (h *Handler) logout(c *gin.Context) {
 func (h *Handler) me(c *gin.Context) {
 	ctx := c.Request.Context()
 	userID := c.GetInt64(middleware.UserIDKey)
-	if _, _, err := h.checkin(ctx, userID); err != nil {
+	if _, _, err := h.service.EnsureDailyCheckin(ctx, userID); err != nil {
 		h.respond(c, nil, err)
 		return
 	}
 	result, err := h.service.Me(ctx, userID)
+	h.respond(c, result, err)
+}
+
+// checkinStatus 查询或显式触发当日惰性签到并返回月度签到日历与连续天数接口。
+func (h *Handler) checkinStatus(c *gin.Context) {
+	ctx := c.Request.Context()
+	userID := c.GetInt64(middleware.UserIDKey)
+	justCheckedIn, _, err := h.service.EnsureDailyCheckin(ctx, userID)
+	if err != nil {
+		h.respond(c, nil, err)
+		return
+	}
+	result, err := h.service.CheckinStatus(ctx, userID)
+	result.JustCheckedIn = justCheckedIn
+	if result.JustCheckedIn && c.Request.Method == http.MethodPost {
+		result.RewardCoins = 1
+	}
 	h.respond(c, result, err)
 }
 

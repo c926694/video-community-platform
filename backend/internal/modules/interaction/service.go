@@ -14,32 +14,29 @@ import (
 	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
-// Service 编排视频点赞委托、投币、一键三连、多收藏夹、观看历史、播放削峰与每日惰性签到。
+// Service 编排视频点赞委托、投币、一键三连、多收藏夹、观看历史与播放削峰。
 type Service struct {
-	users         *user.Service         // 下层用户服务，用于余额扣减与行锁
-	videos        *video.Service        // 下层视频服务，用于校验视频公开状态与摘要拼装
-	likes         *like.Service         // 统一点赞服务
-	repo          Repository            // MySQL 互动单表仓储接口
-	checkinStore  CheckinStore          // Redis 月度签到 Bitmap 存储接口
-	playBuffer    PlayBufferStore       // Redis 播放量与分享去重缓冲接口
-	historyStore  HistoryStore          // Redis 观看历史热缓存与删除标记接口
-	publisher     *mq.Producer          // RocketMQ 生产者
-	outbox        *outbox.Store         // 社交事件 Outbox 存储
-	behavior      *mq.BehaviorPublisher // 推荐行为异步投递器
-	ids           *snowflake.Generator  // Snowflake 主键生成器
-	logger        *slog.Logger          // 结构化日志器
-	wake          chan struct{}         // 唤醒互动统计 Outbox 投递协程的信号通道
-	dailyCheckins dailyCheckins         // 进程内当日已签到用户快速命中集合
+	users        *user.Service         // 下层用户服务，用于余额扣减与行锁
+	videos       *video.Service        // 下层视频服务，用于校验视频公开状态与摘要拼装
+	likes        *like.Service         // 统一点赞服务
+	repo         Repository            // MySQL 互动单表仓储接口
+	playBuffer   PlayBufferStore       // Redis 播放量与分享去重缓冲接口
+	historyStore HistoryStore          // Redis 观看历史热缓存与删除标记接口
+	publisher    *mq.Producer          // RocketMQ 生产者
+	outbox       *outbox.Store         // 社交事件 Outbox 存储
+	behavior     *mq.BehaviorPublisher // 推荐行为异步投递器
+	ids          *snowflake.Generator  // Snowflake 主键生成器
+	logger       *slog.Logger          // 结构化日志器
+	wake         chan struct{}         // 唤醒互动统计 Outbox 投递协程的信号通道
 }
 
 // NewService 创建互动模块业务服务实例。
-func NewService(users *user.Service, videos *video.Service, likes *like.Service, repo Repository, checkinStore CheckinStore, playBuffer PlayBufferStore, historyStore HistoryStore, publisher *mq.Producer, behavior *mq.BehaviorPublisher, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
+func NewService(users *user.Service, videos *video.Service, likes *like.Service, repo Repository, playBuffer PlayBufferStore, historyStore HistoryStore, publisher *mq.Producer, behavior *mq.BehaviorPublisher, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
 	return &Service{
 		users:        users,
 		videos:       videos,
 		likes:        likes,
 		repo:         repo,
-		checkinStore: checkinStore,
 		playBuffer:   playBuffer,
 		historyStore: historyStore,
 		publisher:    publisher,

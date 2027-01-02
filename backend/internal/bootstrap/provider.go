@@ -23,6 +23,8 @@ import (
 	"simple_bilibili/backend/internal/modules/danmaku"
 	"simple_bilibili/backend/internal/modules/interaction"
 	"simple_bilibili/backend/internal/modules/like"
+	"simple_bilibili/backend/internal/modules/message"
+	"simple_bilibili/backend/internal/modules/notification"
 	"simple_bilibili/backend/internal/modules/recommend"
 	"simple_bilibili/backend/internal/modules/social"
 	"simple_bilibili/backend/internal/modules/upload"
@@ -51,17 +53,19 @@ type App struct {
 	hub              *websocket.Hub        // 进程内 WebSocket 连接与弹幕房间中心
 }
 
-// Modules 聚合全部高内聚业务域服务实例。
+// Modules 聚合全部 11 个按 4 层严格单向 DAG 划分的高内聚业务域服务实例。
 type Modules struct {
-	User        *user.Service        // 用户认证、资料与硬币账户服务
-	Video       *video.Service       // 视频稿件、详情缓存、转码与统计热榜服务
-	Upload      *upload.Service      // 图片直传与视频分片上传服务
-	Danmaku     *danmaku.Service     // 实时弹幕发送与历史分段服务
-	Comment     *comment.Service     // 两级楼中楼评论服务
-	Like        *like.Service        // 全站统一点赞中心服务
-	Interaction *interaction.Service // 投币、一键三连、收藏、观看历史与签到服务
-	Social      *social.Service      // 关注、动态流、站内通知与私信服务
-	Recommend   *recommend.Service   // 推荐召回与热度排行榜服务
+	User         *user.Service         // Layer 0：用户认证、资料、硬币账户与每日签到服务
+	Upload       *upload.Service       // Layer 0：图片直传与视频分片上传服务
+	Like         *like.Service         // Layer 0：全站统一点赞中心服务
+	Video        *video.Service        // Layer 1：视频稿件、详情缓存、转码、轮播图与统计热榜服务
+	Danmaku      *danmaku.Service      // Layer 2：实时弹幕发送与历史分段服务
+	Comment      *comment.Service      // Layer 2：两级楼中楼评论服务
+	Interaction  *interaction.Service  // Layer 2：投币、一键三连、收藏与观看历史服务
+	Social       *social.Service       // Layer 2：关注关系、粉丝列表与混合推拉动态流服务
+	Message      *message.Service      // Layer 3：互关一对一文字私信与实时推送服务
+	Notification *notification.Service // Layer 3：全站站内通知与未读计数服务
+	Recommend    *recommend.Service    // Layer 3：推荐多路召回与热度排行榜服务
 }
 
 // New 初始化全部基础设施连接、执行内嵌 SQL 迁移并完成业务模块装配。
@@ -120,16 +124,20 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	}, nil
 }
 
-// NewModules 按严格单向依赖顺序实例化全部业务模块，并通过窄回调注入点赞下游联动。
+// NewModules 按 4 层严格单向 DAG 依赖顺序实例化全部 11 个业务模块，并通过窄回调注入点赞下游联动。
 func NewModules(db *sqlx.DB, client *redis.Client, objects *minio.Client, publisher *mq.Producer, behavior *mq.BehaviorPublisher, tokens *jwt.Manager, ids *snowflake.Generator, appLogger *slog.Logger, hub *websocket.Hub, recorder *metrics.Recorder, uploadCfg config.Upload, socialCfg config.Social) Modules {
 	socialOutbox := outbox.NewStore(db)
+
+	// Layer 0：基础底座模块（无业务模块依赖）。
 	likes := like.NewService(like.NewRepository(db), like.NewLikeStore(client), publisher, ids, appLogger)
-	users := user.NewService(user.NewRepository(db), user.NewSessionStore(client), objects, tokens, ids, appLogger)
+	users := user.NewService(user.NewRepository(db), user.NewSessionStore(client), user.NewCheckinStore(client), objects, tokens, ids, appLogger)
 	uploads := upload.NewService(upload.NewRepository(db), objects, client, ids, appLogger, upload.CleanupConfig{
 		Interval:  uploadCfg.CleanupInterval,
 		ExpireAge: uploadCfg.TaskExpireAfter,
 		BatchSize: uploadCfg.CleanupBatchSize,
 	})
+
+	// Layer 1：核心内容模块。
 	videos := video.NewService(
 		video.NewRepository(db),
 		video.NewBloomStore(client),
@@ -145,71 +153,86 @@ func NewModules(db *sqlx.DB, client *redis.Client, objects *minio.Client, publis
 		socialOutbox,
 	)
 	videos.SetLikes(likes)
+
+	// Layer 2：内容互动与社交关系模块。
+	danmakus := danmaku.NewService(videos, danmaku.NewRepository(db), danmaku.NewHotStore(client), client, hub, publisher, ids, appLogger)
 	comments := comment.NewService(users, videos, likes, comment.NewRepository(db), publisher, ids, appLogger, socialOutbox)
+	interactions := interaction.NewService(
+		users,
+		videos,
+		likes,
+		interaction.NewRepository(db),
+		interaction.NewPlayBufferStore(client),
+		interaction.NewHistoryStore(client),
+		publisher,
+		behavior,
+		ids,
+		appLogger,
+		socialOutbox,
+	)
+	socials := social.NewService(
+		users,
+		videos,
+		likes,
+		social.NewRepository(db),
+		objects,
+		publisher,
+		ids,
+		appLogger,
+		socialCfg.FanoutThreshold,
+		socialOutbox,
+	)
+
+	// 注入统一点赞下游窄回调（评论热评计数回写 + 站内通知投递）。
 	likes.SetHooks(like.DownstreamHooks{
 		ApplyCommentDeltas: comments.ApplyLikeDeltas,
-		OnRecordsPersisted: newLikeNotificationHook(videos, comments, publisher),
+		OnRecordsPersisted: newLikeNotificationHook(videos, comments, socials, publisher),
 	})
 
+	// Layer 3：聚合消费与触达模块。
+	messages := message.NewService(users, socials, message.NewRepository(db), ids, appLogger, hub)
+	notifications := notification.NewService(users, videos, comments, notification.NewRepository(db), notification.NewUnreadStore(client), appLogger)
+	recommends := recommend.NewService(
+		videos,
+		interactions,
+		recommend.NewRepository(db),
+		recommend.NewProfileStore(client),
+		client,
+		behavior,
+		appLogger,
+		recorder,
+	)
+
 	return Modules{
-		User:    users,
-		Video:   videos,
-		Upload:  uploads,
-		Danmaku: danmaku.NewService(videos, danmaku.NewRepository(db), danmaku.NewHotStore(client), client, hub, publisher, ids, appLogger),
-		Comment: comments,
-		Like:    likes,
-		Interaction: interaction.NewService(
-			users,
-			videos,
-			likes,
-			interaction.NewRepository(db),
-			interaction.NewCheckinStore(client),
-			interaction.NewPlayBufferStore(client),
-			interaction.NewHistoryStore(client),
-			publisher,
-			behavior,
-			ids,
-			appLogger,
-			socialOutbox,
-		),
-		Social: social.NewService(
-			users,
-			videos,
-			comments,
-			social.NewRepository(db),
-			social.NewUnreadStore(client),
-			objects,
-			publisher,
-			ids,
-			appLogger,
-			socialCfg.FanoutThreshold,
-			socialOutbox,
-			hub,
-		),
-		Recommend: recommend.NewService(
-			videos,
-			recommend.NewRepository(db),
-			recommend.NewProfileStore(client),
-			client,
-			behavior,
-			appLogger,
-			recorder,
-		),
+		User:         users,
+		Upload:       uploads,
+		Like:         likes,
+		Video:        videos,
+		Danmaku:      danmakus,
+		Comment:      comments,
+		Interaction:  interactions,
+		Social:       socials,
+		Message:      messages,
+		Notification: notifications,
+		Recommend:    recommends,
 	}
 }
 
 // newLikeNotificationHook 构造点赞关系异步落库后的站内通知回调，复用 EventID 保证重试幂等。
-func newLikeNotificationHook(videos *video.Service, comments *comment.Service, publisher *mq.Producer) func(context.Context, []mq.LikeRecordChange) error {
+func newLikeNotificationHook(videos *video.Service, comments *comment.Service, socials *social.Service, publisher *mq.Producer) func(context.Context, []mq.LikeRecordChange) error {
 	return func(ctx context.Context, inserted []mq.LikeRecordChange) error {
 		// 1. 按业务类型收集目标 ID 并批量查询对应作者。
 		videoIDs := make([]int64, 0)
 		commentIDs := make([]int64, 0)
+		dynamicIDs := make([]int64, 0)
 		for _, change := range inserted {
 			switch change.BizType {
 			case like.BizVideo:
 				videoIDs = append(videoIDs, change.TargetID)
 			case like.BizComment:
 				commentIDs = append(commentIDs, change.TargetID)
+			case like.BizDynamic:
+				dynamicIDs = append(dynamicIDs, change.TargetID)
 			}
 		}
 		videoAuthors, err := videos.AuthorsByIDs(ctx, videoIDs)
@@ -217,6 +240,10 @@ func newLikeNotificationHook(videos *video.Service, comments *comment.Service, p
 			return err
 		}
 		commentAuthors, err := comments.AuthorsByIDs(ctx, commentIDs)
+		if err != nil {
+			return err
+		}
+		dynamicAuthors, err := socials.DynamicAuthorsByIDs(ctx, dynamicIDs)
 		if err != nil {
 			return err
 		}
@@ -235,6 +262,10 @@ func newLikeNotificationHook(videos *video.Service, comments *comment.Service, p
 				receiver = commentAuthors[change.TargetID]
 				targetType = 2
 				content = "赞了你的评论"
+			case like.BizDynamic:
+				receiver = dynamicAuthors[change.TargetID]
+				targetType = 0
+				content = "赞了你的动态"
 			default:
 				continue
 			}

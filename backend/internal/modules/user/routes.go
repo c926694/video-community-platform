@@ -19,6 +19,8 @@ func RegisterRoutes(router *gin.RouterGroup, h *Handler, auth, registerLimit, lo
 			me.GET("", h.me)
 			me.PUT("", h.updateProfile)
 			me.PUT("/password", h.changePassword)
+			me.GET("/checkin", h.checkinStatus)
+			me.POST("/checkin", h.checkinStatus)
 		}
 		users.GET("/:id", h.publicProfile)
 	}

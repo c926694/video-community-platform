@@ -14,7 +14,7 @@ import (
 	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
-// Handler 处理关注、动态流、站内通知与私信相关的 HTTP 与 WebSocket 请求。
+// Handler 处理关注与动态流相关的 HTTP 请求。
 type Handler struct {
 	service *Service     // 社交业务服务
 	logger  *slog.Logger // 结构化日志器
@@ -140,6 +140,16 @@ func (h *Handler) deleteDynamic(c *gin.Context) {
 	}
 }
 
+// likeDynamic 返回动态点赞或取消点赞接口处理器。
+func (h *Handler) likeDynamic(wanted bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if id, ok := pathID(c); ok {
+			data, err := h.service.LikeDynamic(c.Request.Context(), viewer(c), id, wanted)
+			h.respond(c, data, err)
+		}
+	}
+}
+
 // feed 游标分页查询关注流动态接口：支持按类型与指定 UP 主筛选。
 func (h *Handler) feed(c *gin.Context) {
 	kind, ok := dynamicType(c)
@@ -178,58 +188,6 @@ func (h *Handler) userDynamics(c *gin.Context) {
 	if !ok {
 		return
 	}
-	data, err := h.service.UserDynamics(c.Request.Context(), id, kind, p)
-	h.respond(c, data, err)
-}
-
-// unread 查询当前用户各分类站内通知未读数接口。
-func (h *Handler) unread(c *gin.Context) {
-	data, err := h.service.Unread(c.Request.Context(), viewer(c))
-	h.respond(c, data, err)
-}
-
-// notifications 游标分页查询当前用户站内通知列表接口。
-func (h *Handler) notifications(c *gin.Context) {
-	var kind uint64
-	if raw := c.Query("type"); raw != "" {
-		var err error
-		kind, err = strconv.ParseUint(raw, 10, 8)
-		if err != nil || kind > 4 {
-			httptransport.Fail(c, httptransport.CodeInvalidParams, "")
-			return
-		}
-	}
-	id := viewer(c)
-	p, ok := pageInput(c, fmt.Sprintf("notifications:%d:%d", id, kind))
-	if !ok {
-		return
-	}
-	data, err := h.service.NotificationList(c.Request.Context(), id, uint8(kind), p)
-	h.respond(c, data, err)
-}
-
-// read 标记站内通知为已读接口：支持单条、按分类或全部已读三选一。
-func (h *Handler) read(c *gin.Context) {
-	var input readInput
-	if c.ShouldBindJSON(&input) != nil {
-		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
-		return
-	}
-	count := 0
-	if input.ID != nil && *input.ID > 0 {
-		count++
-	}
-	if input.Kind != nil && *input.Kind >= 1 && *input.Kind <= 4 {
-		count++
-	}
-	if input.All != nil && *input.All {
-		count++
-	}
-	if count != 1 || (input.ID != nil && *input.ID <= 0) ||
-		(input.Kind != nil && (*input.Kind < 1 || *input.Kind > 4)) || (input.All != nil && !*input.All) {
-		httptransport.Fail(c, httptransport.CodeInvalidParams, "")
-		return
-	}
-	data, err := h.service.ReadNotifications(c.Request.Context(), viewer(c), input)
+	data, err := h.service.UserDynamics(c.Request.Context(), viewer(c), id, kind, p)
 	h.respond(c, data, err)
 }

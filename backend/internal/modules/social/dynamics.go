@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"simple_bilibili/backend/internal/infra/mq"
+	"simple_bilibili/backend/internal/modules/like"
 	"simple_bilibili/backend/internal/pkg/media"
 	httptransport "simple_bilibili/backend/internal/transport/http"
 )
@@ -150,7 +151,7 @@ func (s *Service) Feed(ctx context.Context, viewer, author int64, kind uint8, p 
 	}
 
 	// 2. 读取个人收件箱与大 V 原始动态并按动态 ID 去重归并。
-	inbox, err := s.visible(ctx, p, func(after *position) ([]candidate, error) {
+	inbox, err := s.visible(ctx, viewer, p, func(after *position) ([]candidate, error) {
 		return s.inboxCandidates(ctx, viewer, author, kind, allowsAuthor, after)
 	}, func(dynamicRow) bool { return true })
 	if err != nil {
@@ -162,7 +163,7 @@ func (s *Service) Feed(ctx context.Context, viewer, author int64, kind uint8, p 
 	}
 	for i := 0; i < len(large); i += 500 {
 		chunk := large[i:min(i+500, len(large))]
-		stream, err := s.visible(ctx, p, func(after *position) ([]candidate, error) {
+		stream, err := s.visible(ctx, viewer, p, func(after *position) ([]candidate, error) {
 			return s.postCandidates(ctx, chunk, kind, after)
 		}, func(dynamicRow) bool { return true })
 		if err != nil {
@@ -188,11 +189,11 @@ func (s *Service) Feed(ctx context.Context, viewer, author int64, kind uint8, p 
 }
 
 // UserDynamics 游标分页查询指定用户的个人空间动态列表及可见总数。
-func (s *Service) UserDynamics(ctx context.Context, owner int64, kind uint8, p cursorPage) (pageResult[DynamicItem], error) {
+func (s *Service) UserDynamics(ctx context.Context, viewer, owner int64, kind uint8, p cursorPage) (pageResult[DynamicItem], error) {
 	if _, err := s.users.SocialAccount(ctx, owner); err != nil {
 		return pageResult[DynamicItem]{}, err
 	}
-	items, err := s.visible(ctx, p, func(after *position) ([]candidate, error) {
+	items, err := s.visible(ctx, viewer, p, func(after *position) ([]candidate, error) {
 		return s.postCandidates(ctx, []int64{owner}, kind, after)
 	}, func(dynamicRow) bool { return true })
 	if err != nil {
@@ -203,6 +204,31 @@ func (s *Service) UserDynamics(ctx context.Context, owner int64, kind uint8, p c
 		return pageResult[DynamicItem]{}, err
 	}
 	return dynamicPage(p, items, &total), nil
+}
+
+// LikeDynamic 校验动态存在后委托统一点赞中心执行动态点赞或取消点赞。
+func (s *Service) LikeDynamic(ctx context.Context, userID, dynamicID int64, wanted bool) (dynamicLikeResponse, error) {
+	if _, err := s.findDynamic(ctx, dynamicID); err != nil {
+		return dynamicLikeResponse{}, err
+	}
+	res, err := s.likes.Toggle(ctx, like.BizDynamic, userID, dynamicID, wanted)
+	if err != nil {
+		return dynamicLikeResponse{}, err
+	}
+	return dynamicLikeResponse{Liked: res.Liked, Delta: res.Delta, LikeCount: res.LikeCount}, nil
+}
+
+// DynamicAuthorsByIDs 批量查询动态 ID 对应的发布者用户 ID，供点赞通知回调使用。
+func (s *Service) DynamicAuthorsByIDs(ctx context.Context, ids []int64) (map[int64]int64, error) {
+	rows, err := s.repo.FindDynamicsByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	authors := make(map[int64]int64, len(rows))
+	for _, row := range rows {
+		authors[row.ID] = row.UserID
+	}
+	return authors, nil
 }
 
 // findDynamic 按主键读取动态记录并将 sql.ErrNoRows 映射为动态不存在业务错误。
@@ -232,11 +258,13 @@ func (s *Service) removeImages(ctx context.Context, urls []string) error {
 	return result
 }
 
-// dynamicItems 批量查询作者摘要与公开视频卡片，在内存中拼装完整动态展示列表。
-func (s *Service) dynamicItems(ctx context.Context, rows []dynamicRow) ([]DynamicItem, error) {
+// dynamicItems 批量查询作者摘要、公开视频卡片与实时点赞状态，在内存中拼装完整动态展示列表。
+func (s *Service) dynamicItems(ctx context.Context, viewer int64, rows []dynamicRow) ([]DynamicItem, error) {
+	dynamicIDs := make([]int64, 0, len(rows))
 	userIDs := make([]int64, 0, len(rows))
 	videoIDs := make([]int64, 0, len(rows))
 	for _, row := range rows {
+		dynamicIDs = append(dynamicIDs, row.ID)
 		userIDs = append(userIDs, row.UserID)
 		if row.VideoID != nil {
 			videoIDs = append(videoIDs, *row.VideoID)
@@ -249,6 +277,22 @@ func (s *Service) dynamicItems(ctx context.Context, rows []dynamicRow) ([]Dynami
 	videos, err := s.videos.SummariesByIDs(ctx, videoIDs)
 	if err != nil {
 		return nil, err
+	}
+	var likeCounts map[int64]int64
+	var likedStates map[int64]bool
+	if s.likes != nil && len(dynamicIDs) > 0 {
+		if counts, err := s.likes.BatchCount(ctx, like.BizDynamic, dynamicIDs); err != nil {
+			s.logger.WarnContext(ctx, "批量读取动态实时点赞数失败", "error", err)
+		} else {
+			likeCounts = counts
+		}
+		if viewer > 0 {
+			if states, err := s.likes.BatchIsLiked(ctx, like.BizDynamic, viewer, dynamicIDs); err != nil {
+				s.logger.WarnContext(ctx, "批量读取动态点赞状态失败", "user_id", viewer, "error", err)
+			} else {
+				likedStates = states
+			}
+		}
 	}
 	output := make([]DynamicItem, 0, len(rows))
 	for _, row := range rows {
@@ -263,6 +307,8 @@ func (s *Service) dynamicItems(ctx context.Context, rows []dynamicRow) ([]Dynami
 			ImageURLs: []string{},
 			CreatedAt: row.CreatedAt,
 			Author:    author,
+			LikeCount: likeCounts[row.ID],
+			Liked:     likedStates[row.ID],
 		}
 		if row.Kind == 1 {
 			if row.VideoID == nil {
@@ -293,7 +339,7 @@ type candidate struct {
 }
 
 // visible 循环按游标分批读取候选动态并过滤不可见内容，直至收齐一页加一条或扫描结束。
-func (s *Service) visible(ctx context.Context, p cursorPage, load func(*position) ([]candidate, error), allows func(dynamicRow) bool) ([]DynamicItem, error) {
+func (s *Service) visible(ctx context.Context, viewer int64, p cursorPage, load func(*position) ([]candidate, error), allows func(dynamicRow) bool) ([]DynamicItem, error) {
 	result := make([]DynamicItem, 0, p.Size+1)
 	after := p.After
 	for len(result) < p.Size+1 {
@@ -310,7 +356,7 @@ func (s *Service) visible(ctx context.Context, p cursorPage, load func(*position
 				batch = append(batch, *entry.row)
 			}
 		}
-		items, err := s.dynamicItems(ctx, batch)
+		items, err := s.dynamicItems(ctx, viewer, batch)
 		if err != nil {
 			return nil, err
 		}

@@ -18,7 +18,6 @@ import (
 
 	"simple_bilibili/backend/internal/config"
 	"simple_bilibili/backend/internal/infra/mq"
-	"simple_bilibili/backend/internal/modules/recommend"
 	"simple_bilibili/backend/internal/modules/video"
 	"simple_bilibili/backend/internal/pkg/snowflake"
 )
@@ -336,7 +335,7 @@ func (f *recommendFixture) verifyRecall(t *testing.T) {
 
 func (f *recommendFixture) verifyBanners(t *testing.T) {
 	t.Helper()
-	var list []recommend.Banner
+	var list []video.Banner
 	f.client.call(t, http.MethodGet, bannersURL, "", nil, 0, &list)
 	if list == nil || len(list) != 0 {
 		t.Fatalf("无轮播时返回 %+v", list)

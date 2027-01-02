@@ -37,7 +37,7 @@ func (s *Service) Feed(ctx context.Context, userID int64, size int, excluded map
 		return feedResponse{}, err
 	}
 	categoryWeights, tagWeights := interestWeights(categories), interestWeights(tags)
-	rows, err := s.scoreCandidates(ctx, ids, userID, excluded, func(row videoInfo, tags []int64) float64 {
+	rows, err := s.scoreCandidates(ctx, ids, userID, excluded, func(row video.RecallMeta, tags []int64) float64 {
 		var categoryWeight, matched float64
 		if row.CategoryID != nil {
 			categoryWeight = categoryWeights[int64(*row.CategoryID)]
@@ -72,11 +72,11 @@ func (s *Service) Related(ctx context.Context, bvid string, userID int64, limit 
 		return nil, err
 	}
 	ids := []int64{target.ID}
-	videos, err := s.repo.VideosByIDs(ctx, ids, false)
+	videos, err := s.videos.RecallVideosByIDs(ctx, ids, false)
 	if err != nil {
 		return nil, err
 	}
-	tags, err := s.repo.TagsByVideoIDs(ctx, ids)
+	tags, err := s.videos.TagIDsByVideoIDs(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +91,7 @@ func (s *Service) Related(ctx context.Context, bvid string, userID int64, limit 
 	for _, id := range tags[target.ID] {
 		matching[id] = true
 	}
-	rows, err := s.scoreCandidates(ctx, pool, userID, map[int64]bool{target.ID: true}, func(row videoInfo, tags []int64) float64 {
+	rows, err := s.scoreCandidates(ctx, pool, userID, map[int64]bool{target.ID: true}, func(row video.RecallMeta, tags []int64) float64 {
 		var score float64
 		for _, tagID := range tags {
 			if matching[tagID] {
@@ -134,7 +134,7 @@ func (s *Service) feedIDs(ctx context.Context, categories, tags []interest) ([]i
 		return nil, err
 	}
 	// 即使首页已展示最新的 100 条，也继续提供下一批候选。
-	latest, err := s.repo.LatestVideoIDs(ctx, 0, 0, maxExcludedIDs+maxFeedSize)
+	latest, err := s.videos.LatestPublishedIDs(ctx, 0, 0, maxExcludedIDs+maxFeedSize)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +145,7 @@ func (s *Service) feedIDs(ctx context.Context, categories, tags []interest) ([]i
 			return nil, err
 		}
 		if len(ranked) == 0 {
-			ranked, err = s.repo.LatestVideoIDs(ctx, int32(category.ID), 0, 50)
+			ranked, err = s.videos.LatestPublishedIDs(ctx, int32(category.ID), 0, 50)
 			if err != nil {
 				return nil, err
 			}
@@ -156,7 +156,7 @@ func (s *Service) feedIDs(ctx context.Context, categories, tags []interest) ([]i
 	for _, tag := range tags {
 		tagIDs = append(tagIDs, tag.ID)
 	}
-	tagged, err := s.repo.RecentVideoIDsByTags(ctx, tagIDs, 120)
+	tagged, err := s.videos.RecentVideoIDsByTags(ctx, tagIDs, 120)
 	if err != nil {
 		return nil, err
 	}
@@ -164,12 +164,12 @@ func (s *Service) feedIDs(ctx context.Context, categories, tags []interest) ([]i
 }
 
 // relatedIDs 执行详情页相关推荐的多路召回（同标签、同作者与同分区热榜）。
-func (s *Service) relatedIDs(ctx context.Context, target videoInfo, tags []int64) ([]int64, error) {
-	tagged, err := s.repo.RecentVideoIDsByTags(ctx, tags, 100)
+func (s *Service) relatedIDs(ctx context.Context, target video.RecallMeta, tags []int64) ([]int64, error) {
+	tagged, err := s.videos.RecentVideoIDsByTags(ctx, tags, 100)
 	if err != nil {
 		return nil, err
 	}
-	author, err := s.repo.LatestVideoIDs(ctx, 0, target.AuthorID, 50)
+	author, err := s.videos.LatestPublishedIDs(ctx, 0, target.AuthorID, 50)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +186,7 @@ func (s *Service) relatedIDs(ctx context.Context, target videoInfo, tags []int64
 
 // scoreCandidates 对候选视频集合去重、过滤屏蔽项、加载元数据并按综合得分倒序排列。
 func (s *Service) scoreCandidates(ctx context.Context, ids []int64, userID int64, excluded map[int64]bool,
-	score func(videoInfo, []int64) float64) ([]candidate, error) {
+	score func(video.RecallMeta, []int64) float64) ([]candidate, error) {
 	// 1. 去重并排除请求显式跳过及用户已屏蔽的视频。
 	unique := make(map[int64]struct{}, len(ids))
 	for _, id := range ids {
@@ -204,16 +204,16 @@ func (s *Service) scoreCandidates(ctx context.Context, ids []int64, userID int64
 	}
 
 	// 2. 批量加载已发布视频元数据、实时热度与关联标签。
-	videos, err := s.repo.VideosByIDs(ctx, ids, true)
+	videos, err := s.videos.RecallVideosByIDs(ctx, ids, true)
 	if err != nil {
 		return nil, err
 	}
 	ids = slices.Collect(maps.Keys(videos))
-	hot, err := s.repo.HotScoresByVideoIDs(ctx, ids)
+	hot, err := s.videos.HotScoresByVideoIDs(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	tags, err := s.repo.TagsByVideoIDs(ctx, ids)
+	tags, err := s.videos.TagIDsByVideoIDs(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -223,8 +223,8 @@ func (s *Service) scoreCandidates(ctx context.Context, ids []int64, userID int64
 	now := time.Now()
 	for id, row := range videos {
 		rows = append(rows, candidate{
-			videoInfo: row,
-			score:     score(row, tags[id]) + math.Log1p(hotrank.Current(hot[id], now)),
+			RecallMeta: row,
+			score:      score(row, tags[id]) + math.Log1p(hotrank.Current(hot[id], now)),
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool {
@@ -242,7 +242,7 @@ func (s *Service) preferUnwatched(ctx context.Context, userID int64, rows []cand
 	for _, row := range rows {
 		ids = append(ids, row.ID)
 	}
-	watched, err := s.repo.RecentWatchedVideoIDs(ctx, userID, ids, time.Now().UTC().Add(-recentWatchWindow))
+	watched, err := s.history.RecentWatchedVideoIDs(ctx, userID, ids, time.Now().UTC().Add(-recentWatchWindow))
 	if err != nil {
 		return nil, err
 	}

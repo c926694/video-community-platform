@@ -16,7 +16,7 @@ const (
 	maxExcludedIDs = 100
 )
 
-// Handler 处理推荐流、排行榜、轮播图与负反馈 HTTP 请求。
+// Handler 处理推荐流、排行榜与负反馈 HTTP 请求。
 type Handler struct {
 	service *Service     // 推荐领域业务服务
 	logger  *slog.Logger // 结构化日志器
@@ -71,12 +71,6 @@ func (h *Handler) related(c *gin.Context) {
 func (h *Handler) dislike(c *gin.Context) {
 	err := h.service.Dislike(c.Request.Context(), c.GetInt64(middleware.UserIDKey), c.Param("bvid"))
 	h.respond(c, gin.H{"disliked": true}, err)
-}
-
-// banners 处理首页轮播图查询请求。
-func (h *Handler) banners(c *gin.Context) {
-	items, err := h.service.Banners(c.Request.Context())
-	h.respond(c, items, err)
 }
 
 // readSize 读取并校验查询参数中的条目数量上限。

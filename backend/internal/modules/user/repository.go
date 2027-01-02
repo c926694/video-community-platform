@@ -15,7 +15,7 @@ const (
 	userSocialColumns  = "id, following_count, follower_count, status"
 )
 
-// Repository 定义用户模块对 MySQL user 表的全部单表数据存取接口。
+// Repository 定义用户模块对 MySQL user 与 user_checkin 表的全部单表数据存取接口。
 type Repository interface {
 	// InTransaction 在单个数据库事务内执行回调函数。
 	InTransaction(ctx context.Context, run func(context.Context) error) error
@@ -51,6 +51,10 @@ type Repository interface {
 	FindSocialAccountsByIDs(ctx context.Context, ids []int64) ([]SocialAccount, error)
 	// UpdateFollowCounts 按用户 ID 升序同步增减关注方关注数与被关注方粉丝数，避免互关死锁。
 	UpdateFollowCounts(ctx context.Context, source, target int64, delta int) error
+	// InsertCheckin 幂等插入用户某日签到记录，返回是否为当天首次签到。
+	InsertCheckin(ctx context.Context, id, userID int64, date string) (bool, error)
+	// FindCheckinDays 查询用户在指定日期区间内已签到的自然日编号列表（1~31）。
+	FindCheckinDays(ctx context.Context, userID int64, start, end string) ([]int, error)
 }
 
 type sqlRepository struct {
@@ -244,4 +248,23 @@ func (r *sqlRepository) UpdateFollowCounts(ctx context.Context, source, target i
 	}
 	_, err := conn.ExecContext(ctx, second, delta, max(source, target))
 	return err
+}
+
+// InsertCheckin 幂等插入用户某日签到记录，返回是否为当天首次签到。
+func (r *sqlRepository) InsertCheckin(ctx context.Context, id, userID int64, date string) (bool, error) {
+	result, err := tx.Executor(ctx, r.db).ExecContext(ctx,
+		"INSERT IGNORE INTO user_checkin (id,user_id,checkin_date,reward_coins) VALUES (?,?,?,1)", id, userID, date)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+// FindCheckinDays 查询用户在指定日期区间内已签到的自然日编号列表（1~31）。
+func (r *sqlRepository) FindCheckinDays(ctx context.Context, userID int64, start, end string) ([]int, error) {
+	var days []int
+	err := sqlx.SelectContext(ctx, tx.Executor(ctx, r.db), &days, `SELECT DAY(checkin_date) FROM user_checkin
+		WHERE user_id = ? AND checkin_date >= ? AND checkin_date < ?`, userID, start, end)
+	return days, err
 }

@@ -125,6 +125,11 @@ func (s *Service) DeleteHistory(ctx context.Context, userID int64, bvid string) 
 	return s.repo.DeleteHistoryRows(ctx, userID, videoID, cutoff)
 }
 
+// RecentWatchedVideoIDs 查询用户在指定时间窗口内已观看过的候选视频集合，供推荐流未看优先排序使用。
+func (s *Service) RecentWatchedVideoIDs(ctx context.Context, userID int64, ids []int64, since time.Time) (map[int64]bool, error) {
+	return s.repo.FindRecentWatchedVideoIDs(ctx, userID, ids, since)
+}
+
 // mergedHistory 合并 MySQL 历史与 Redis 热进度，排除早于删除截止时间的记录并按最新时间倒序排列。
 func (s *Service) mergedHistory(ctx context.Context, userID, videoID int64) ([]mq.WatchHistoryEvent, error) {
 	rows, err := s.repo.FindHistoryRows(ctx, userID, videoID)

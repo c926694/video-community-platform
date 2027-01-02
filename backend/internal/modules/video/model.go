@@ -102,3 +102,25 @@ type bloomCodeRow struct {
 	ID   int64  `db:"id"`    // 分页扫描游标 ID
 	Code string `db:"bv_id"` // 待登记的公开 BV 编号
 }
+
+// BannerRecord 映射 home_banner 表中的首页轮播图配置记录。
+type BannerRecord struct {
+	ID        int64  `db:"id"`         // 轮播图主键 ID
+	Title     string `db:"title"`      // 轮播图标题
+	ImageURL  string `db:"image_url"`  // 轮播图图片地址
+	LinkURL   string `db:"link_url"`   // 点击跳转链接地址
+	SortOrder int    `db:"sort_order"` // 展示排序权重（越小越靠前）
+}
+
+// RecallMeta 描述推荐召回与打分所需的最小视频元数据。
+type RecallMeta struct {
+	ID         int64  `db:"id"`          // 视频主键 ID
+	AuthorID   int64  `db:"author_id"`   // 投稿作者用户 ID
+	CategoryID *int32 `db:"category_id"` // 所属分区 ID（可为空）
+}
+
+// rankedScoreRow 映射视频热度分批量查询的单条结果。
+type rankedScoreRow struct {
+	ID    int64   `db:"video_id"`  // 视频主键 ID
+	Score float64 `db:"hot_score"` // 当前热度得分
+}

@@ -20,19 +20,29 @@ import (
 	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
-// Service 编排用户认证、会话管理、个人资料、硬币账户及跨模块用户查询。
+// Service 编排用户认证、会话管理、个人资料、硬币账户、每日签到及跨模块用户查询。
 type Service struct {
-	repo     Repository           // MySQL 用户单表仓储接口
-	sessions SessionStore         // Redis 刷新会话与吊销黑名单存储接口
-	objects  *minio.Client        // 对象存储客户端，用于头像校验、转正与清理
-	tokens   *jwt.Manager         // 双 Token 签发与解析管理器
-	ids      *snowflake.Generator // 用户主键 Snowflake 生成器
-	logger   *slog.Logger         // 结构化日志器
+	repo          Repository           // MySQL 用户与签到单表仓储接口
+	sessions      SessionStore         // Redis 刷新会话与吊销黑名单存储接口
+	checkinStore  CheckinStore         // Redis 月度签到 Bitmap 存储接口
+	objects       *minio.Client        // 对象存储客户端，用于头像校验、转正与清理
+	tokens        *jwt.Manager         // 双 Token 签发与解析管理器
+	ids           *snowflake.Generator // 用户与签到主键 Snowflake 生成器
+	logger        *slog.Logger         // 结构化日志器
+	dailyCheckins dailyCheckins        // 进程内当日已签到用户快速命中集合
 }
 
 // NewService 创建用户模块业务服务实例。
-func NewService(repo Repository, sessions SessionStore, objects *minio.Client, tokens *jwt.Manager, ids *snowflake.Generator, logger *slog.Logger) *Service {
-	return &Service{repo: repo, sessions: sessions, objects: objects, tokens: tokens, ids: ids, logger: logger}
+func NewService(repo Repository, sessions SessionStore, checkinStore CheckinStore, objects *minio.Client, tokens *jwt.Manager, ids *snowflake.Generator, logger *slog.Logger) *Service {
+	return &Service{
+		repo:         repo,
+		sessions:     sessions,
+		checkinStore: checkinStore,
+		objects:      objects,
+		tokens:       tokens,
+		ids:          ids,
+		logger:       logger,
+	}
 }
 
 // NicknamesByIDs 批量查询一组用户的展示昵称映射。

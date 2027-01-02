@@ -65,12 +65,10 @@ type Repository interface {
 	DeleteFolder(ctx context.Context, id int64) (bool, error)
 	// FindStillFavorited 批量检查一组视频是否仍存在于指定用户的其他收藏夹中。
 	FindStillFavorited(ctx context.Context, userID int64, ids []int64) (map[int64]bool, error)
-	// InsertCheckin 幂等插入用户某日签到记录，返回是否为当天首次签到。
-	InsertCheckin(ctx context.Context, id, userID int64, date string) (bool, error)
-	// FindCheckinDays 查询用户在指定日期区间内已签到的自然日编号列表（1~31）。
-	FindCheckinDays(ctx context.Context, userID int64, start, end string) ([]int, error)
 	// FindHistoryRows 查询用户的观看历史记录（videoID>0 时仅查指定视频）。
 	FindHistoryRows(ctx context.Context, userID, videoID int64) ([]mq.WatchHistoryEvent, error)
+	// FindRecentWatchedVideoIDs 查询用户在指定时间窗口内观看过的候选视频 ID 集合。
+	FindRecentWatchedVideoIDs(ctx context.Context, userID int64, ids []int64, since time.Time) (map[int64]bool, error)
 	// DeleteHistoryRows 删除用户在截止时间之前的全部或单条视频观看历史。
 	DeleteHistoryRows(ctx context.Context, userID, videoID int64, cutoff time.Time) error
 	// UpsertHistoryBatch 批量按时间与事件 ID 幂等合并写入观看历史记录。
@@ -305,25 +303,6 @@ func (r *sqlRepository) FindStillFavorited(ctx context.Context, userID int64, id
 	return result, nil
 }
 
-// InsertCheckin 幂等插入用户某日签到记录，返回是否为当天首次签到。
-func (r *sqlRepository) InsertCheckin(ctx context.Context, id, userID int64, date string) (bool, error) {
-	result, err := tx.Executor(ctx, r.db).ExecContext(ctx,
-		"INSERT IGNORE INTO user_checkin (id,user_id,checkin_date,reward_coins) VALUES (?,?,?,1)", id, userID, date)
-	if err != nil {
-		return false, err
-	}
-	n, err := result.RowsAffected()
-	return n == 1, err
-}
-
-// FindCheckinDays 查询用户在指定日期区间内已签到的自然日编号列表（1~31）。
-func (r *sqlRepository) FindCheckinDays(ctx context.Context, userID int64, start, end string) ([]int, error) {
-	var days []int
-	err := sqlx.SelectContext(ctx, tx.Executor(ctx, r.db), &days, `SELECT DAY(checkin_date) FROM user_checkin
-		WHERE user_id = ? AND checkin_date >= ? AND checkin_date < ?`, userID, start, end)
-	return days, err
-}
-
 // FindHistoryRows 查询用户的观看历史记录（videoID>0 时仅查指定视频）。
 func (r *sqlRepository) FindHistoryRows(ctx context.Context, userID, videoID int64) ([]mq.WatchHistoryEvent, error) {
 	query := "SELECT id, user_id, video_id, part_id, progress_sec, watched_at FROM watch_history WHERE user_id = ?"
@@ -335,6 +314,26 @@ func (r *sqlRepository) FindHistoryRows(ctx context.Context, userID, videoID int
 	var rows []mq.WatchHistoryEvent
 	err := r.db.SelectContext(ctx, &rows, query, args...)
 	return rows, err
+}
+
+// FindRecentWatchedVideoIDs 查询用户在指定时间窗口内观看过的候选视频 ID 集合。
+func (r *sqlRepository) FindRecentWatchedVideoIDs(ctx context.Context, userID int64, ids []int64, since time.Time) (map[int64]bool, error) {
+	result := make(map[int64]bool)
+	if len(ids) == 0 {
+		return result, nil
+	}
+	query, args, err := sqlx.In("SELECT video_id FROM watch_history WHERE user_id = ? AND video_id IN (?) AND watched_at >= ?", userID, ids, since)
+	if err != nil {
+		return nil, err
+	}
+	var rows []int64
+	if err := r.db.SelectContext(ctx, &rows, r.db.Rebind(query), args...); err != nil {
+		return nil, err
+	}
+	for _, id := range rows {
+		result[id] = true
+	}
+	return result, nil
 }
 
 // DeleteHistoryRows 删除用户在截止时间之前的全部或单条视频观看历史。

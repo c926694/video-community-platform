@@ -1,10 +1,36 @@
-package social
+package notification
 
 import (
 	"context"
+	"log/slog"
 
 	"simple_bilibili/backend/internal/infra/mq"
+	"simple_bilibili/backend/internal/modules/comment"
+	"simple_bilibili/backend/internal/modules/user"
+	"simple_bilibili/backend/internal/modules/video"
 )
+
+// Service 编排全站站内通知的落库、未读计数缓存、已读标记与列表组装。
+type Service struct {
+	repo     Repository       // MySQL 站内通知单表仓储接口
+	unread   UnreadStore      // Redis 未读通知计数 Hash 存储接口
+	users    *user.Service    // 下层用户服务（查询触发者摘要）
+	videos   *video.Service   // 下层视频服务（查询关联视频卡片）
+	comments *comment.Service // 下层评论服务（按评论 ID 反查所属视频 ID）
+	logger   *slog.Logger     // 结构化日志器
+}
+
+// NewService 创建站内通知模块业务服务实例。
+func NewService(users *user.Service, videos *video.Service, comments *comment.Service, repo Repository, unread UnreadStore, logger *slog.Logger) *Service {
+	return &Service{
+		repo:     repo,
+		unread:   unread,
+		users:    users,
+		videos:   videos,
+		comments: comments,
+		logger:   logger,
+	}
+}
 
 // Unread 查询指定用户四类站内通知的未读数汇总，未命中缓存时回源 MySQL 并回填 Hash。
 func (s *Service) Unread(ctx context.Context, userID int64) (unreadCount, error) {
@@ -60,11 +86,11 @@ func (s *Service) ReadNotifications(ctx context.Context, receiver int64, input r
 }
 
 // NotificationList 游标分页查询站内通知列表并批量拼装触发者与关联视频卡片。
-func (s *Service) NotificationList(ctx context.Context, receiver int64, kind uint8, p cursorPage) (pageResult[NotificationItem], error) {
+func (s *Service) NotificationList(ctx context.Context, receiver int64, kind uint8, p cursorPage) (pageResult, error) {
 	// 1. 按可选分类与游标查询本页通知及总数。
 	rows, total, err := s.repo.FindNotifications(ctx, receiver, kind, p)
 	if err != nil {
-		return pageResult[NotificationItem]{}, err
+		return pageResult{}, err
 	}
 	more := p.more(len(rows))
 	rows = rows[:min(p.Size, len(rows))]
@@ -88,22 +114,22 @@ func (s *Service) NotificationList(ctx context.Context, receiver int64, kind uin
 	}
 	people, err := s.summaries(ctx, senders)
 	if err != nil {
-		return pageResult[NotificationItem]{}, err
+		return pageResult{}, err
 	}
 	byComment, err := s.comments.VideoIDsByCommentIDs(ctx, comments)
 	if err != nil {
-		return pageResult[NotificationItem]{}, err
+		return pageResult{}, err
 	}
 	for _, id := range byComment {
 		videos = append(videos, id)
 	}
 	cards, err := s.videos.NotificationVideosByIDs(ctx, videos)
 	if err != nil {
-		return pageResult[NotificationItem]{}, err
+		return pageResult{}, err
 	}
 
 	// 3. 在内存中拼装通知展示列表与下一页游标。
-	result := pageResult[NotificationItem]{Items: make([]NotificationItem, 0, len(rows)), Total: &total, PageSize: p.Size, HasMore: more}
+	result := pageResult{Items: make([]NotificationItem, 0, len(rows)), Total: &total, PageSize: p.Size, HasMore: more}
 	for _, row := range rows {
 		item := NotificationItem{
 			ID:         row.ID,
@@ -130,6 +156,21 @@ func (s *Service) NotificationList(ctx context.Context, receiver int64, kind uin
 	}
 	if more {
 		result.NextCursor = nextCursor(p, rows[len(rows)-1].position, true)
+	}
+	return result, nil
+}
+
+// summaries 分批向用户模块查询触发者公开摘要映射。
+func (s *Service) summaries(ctx context.Context, ids []int64) (map[int64]user.PublicSummary, error) {
+	result := make(map[int64]user.PublicSummary, len(ids))
+	for i := 0; i < len(ids); i += 500 {
+		rows, err := s.users.PublicSummariesByIDs(ctx, ids[i:min(i+500, len(ids))])
+		if err != nil {
+			return nil, err
+		}
+		for id, item := range rows {
+			result[id] = item
+		}
 	}
 	return result, nil
 }

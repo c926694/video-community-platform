@@ -15,27 +15,19 @@ import (
 	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
-// Run 启动动态写扩散消费者、站内通知消费者以及社交 Outbox 定时扫描投递协程。
+// Run 启动动态写扩散消费者以及社交 Outbox 定时扫描投递协程。
 func (s *Service) Run(ctx context.Context, cfg config.RocketMQ, recorder *metrics.Recorder) error {
 	group, ctx := errgroup.WithContext(ctx)
-	for _, stream := range []struct {
-		topic, group string
-		handle       mq.PullBatchHandler
-	}{
-		{mq.DynamicFanoutTopic, mq.DynamicFanoutConsumerGroup, s.fanoutBatch},
-		{mq.NotificationTopic, mq.NotificationConsumerGroup, s.notificationBatch},
-	} {
-		client, err := mq.NewPullConsumer(ctx, cfg, stream.group,
-			mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(recorder))
-		if err != nil {
-			return err
-		}
-		group.Go(func() error {
-			return client.RunBatch(ctx, stream.topic, "*", mq.PullBatchConfig{
-				BatchSize: 64, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
-			}, stream.handle)
-		})
+	client, err := mq.NewPullConsumer(ctx, cfg, mq.DynamicFanoutConsumerGroup,
+		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(recorder))
+	if err != nil {
+		return err
 	}
+	group.Go(func() error {
+		return client.RunBatch(ctx, mq.DynamicFanoutTopic, "*", mq.PullBatchConfig{
+			BatchSize: 64, PollTimeout: 500 * time.Millisecond, RetryBackoff: time.Second,
+		}, s.fanoutBatch)
+	})
 	group.Go(func() error {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
@@ -160,20 +152,4 @@ func (s *Service) fanout(ctx context.Context, id int64) error {
 			return nil
 		}
 	}
-}
-
-// notificationBatch 批量消费站内通知消息并幂等写入数据库及未读缓存。
-func (s *Service) notificationBatch(ctx context.Context, messages []mq.Message) error {
-	for _, msg := range messages {
-		var event mq.NotificationEvent
-		if err := msg.DecodeJSON(&event); err != nil || event.ID <= 0 || event.ReceiverID <= 0 ||
-			event.NotifyType < 1 || event.NotifyType > 4 || event.TargetType > 2 || event.CreatedAt.IsZero() {
-			s.logger.WarnContext(ctx, "跳过无效的站内消息", "msg_id", msg.MsgID, "error", err)
-			continue
-		}
-		if err := s.SaveNotification(ctx, event); err != nil {
-			return err
-		}
-	}
-	return nil
 }

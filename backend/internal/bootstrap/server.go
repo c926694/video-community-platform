@@ -16,6 +16,8 @@ import (
 	"simple_bilibili/backend/internal/modules/comment"
 	"simple_bilibili/backend/internal/modules/danmaku"
 	"simple_bilibili/backend/internal/modules/interaction"
+	"simple_bilibili/backend/internal/modules/message"
+	"simple_bilibili/backend/internal/modules/notification"
 	"simple_bilibili/backend/internal/modules/recommend"
 	"simple_bilibili/backend/internal/modules/social"
 	"simple_bilibili/backend/internal/modules/upload"
@@ -74,12 +76,11 @@ func (a *App) router() (*gin.Engine, error) {
 		return nil, fmt.Errorf("配置可信代理: %w", err)
 	}
 	api := router.Group("/api/v1")
-	checkin := a.Modules.Interaction.EnsureDailyCheckin
 	auth := middleware.Authenticate(a.tokens, a.Modules.User.AccessRevoked, a.logger)
 	optionalAuth := middleware.AuthenticateOptional(a.tokens, a.Modules.User.AccessRevoked, a.logger)
 	writeLimit := middleware.RateLimitByUser(a.redis, a.logger, "interaction-write", 30, 10*time.Second)
 
-	user.RegisterRoutes(api, user.NewHandler(a.Modules.User, a.logger, checkin), auth,
+	user.RegisterRoutes(api, user.NewHandler(a.Modules.User, a.logger), auth,
 		middleware.RateLimit(a.redis, a.logger, "register", 5, time.Minute),
 		middleware.RateLimit(a.redis, a.logger, "login", 20, time.Minute),
 	)
@@ -92,10 +93,10 @@ func (a *App) router() (*gin.Engine, error) {
 	interaction.RegisterRoutes(api, interaction.NewHandler(a.Modules.Interaction, a.logger), auth, optionalAuth, writeLimit)
 	comment.RegisterRoutes(api, comment.NewHandler(a.Modules.Comment, a.logger), auth, optionalAuth,
 		middleware.RateLimitByUser(a.redis, a.logger, "comment", 3, 10*time.Second))
-	socialHandler := social.NewHandler(a.Modules.Social, a.logger)
-	social.RegisterRoutes(api, socialHandler, auth, optionalAuth,
+	social.RegisterRoutes(api, social.NewHandler(a.Modules.Social, a.logger), auth, optionalAuth,
 		middleware.RateLimitByUser(a.redis, a.logger, "dynamic", 3, 10*time.Second), writeLimit)
-	social.RegisterPrivateRoutes(router, api, socialHandler, auth)
+	message.RegisterRoutes(router, api, message.NewHandler(a.Modules.Message, a.logger), auth)
+	notification.RegisterRoutes(api, notification.NewHandler(a.Modules.Notification, a.logger), auth)
 	recommend.RegisterRoutes(api, recommend.NewHandler(a.Modules.Recommend, a.logger), auth, optionalAuth)
 	return router, nil
 }

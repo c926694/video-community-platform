@@ -8,6 +8,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"simple_bilibili/backend/internal/infra/mq"
+	"simple_bilibili/backend/internal/modules/video"
 )
 
 const (
@@ -24,7 +25,7 @@ type ProfileStore interface {
 	// FilterDisliked 从候选视频 ID 列表中剔除用户已标记不感兴趣的视频。
 	FilterDisliked(ctx context.Context, userID int64, ids []int64) ([]int64, error)
 	// ApplyBehaviorUpdates 批量把新增行为事件的分区、标签兴趣增量与屏蔽项写入 Redis 画像。
-	ApplyBehaviorUpdates(ctx context.Context, events []mq.UserBehaviorEvent, videos map[int64]videoInfo, tags map[int64][]int64) error
+	ApplyBehaviorUpdates(ctx context.Context, events []mq.UserBehaviorEvent, videos map[int64]video.RecallMeta, tags map[int64][]int64) error
 }
 
 var _ ProfileStore = (*redisProfileStore)(nil)
@@ -91,7 +92,7 @@ func (s *redisProfileStore) FilterDisliked(ctx context.Context, userID int64, id
 }
 
 // ApplyBehaviorUpdates 批量把新增行为事件的分区、标签兴趣增量与屏蔽项写入 Redis 画像。
-func (s *redisProfileStore) ApplyBehaviorUpdates(ctx context.Context, events []mq.UserBehaviorEvent, videos map[int64]videoInfo, tags map[int64][]int64) error {
+func (s *redisProfileStore) ApplyBehaviorUpdates(ctx context.Context, events []mq.UserBehaviorEvent, videos map[int64]video.RecallMeta, tags map[int64][]int64) error {
 	_, err := s.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
 		refreshTTL := make(map[string]struct{})
 		for _, event := range events {

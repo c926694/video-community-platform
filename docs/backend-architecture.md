@@ -9,7 +9,7 @@
 - **Server（`cmd/server`）** 提供 Gin HTTP REST 接口与 WebSocket 长连接。
 - **Worker（`cmd/worker`）** 运行 RocketMQ 消费者，执行 FFmpeg 转码、统一点赞聚合落库、互动统计与热榜更新、行为画像更新、站内消息生成和动态分发。FFmpeg 转码通过并发信号量与 `-threads` 参数限制 CPU 占用。
 
-核心业务代码按领域纵向划分为 9 个高内聚模块，存放在 `backend/internal/modules/` 下。每个模块内部平铺 `routes.go`、`handler.go`、`service.go`、`repository.go`（纯 MySQL 接口与实现）、`model.go`、`dto.go`；存在专属复杂 Redis 数据结构（如热榜 ZSet、布隆位图、签到 Bitmap、播放缓冲 Hash、未读计数 Hash、用户画像 ZSet 等）时单独拆分角色命名的 Redis Store 文件（如 `hot_rank_store.go`、`bloom_store.go`、`checkin_store.go`），有异步消费或定时计算任务的模块在同目录内放置 `consumer.go` 或 `jobs.go`。
+核心业务代码按领域纵向划分为 11 个高内聚模块（4 层严格单向 DAG），存放在 `backend/internal/modules/` 下。每个模块内部平铺 `routes.go`、`handler.go`、`service.go`、`repository.go`（纯 MySQL 接口与实现）、`model.go`、`dto.go`；存在专属复杂 Redis 数据结构（如热榜 ZSet、布隆位图、签到 Bitmap、播放缓冲 Hash、未读计数 Hash、用户画像 ZSet 等）时单独拆分角色命名的 Redis Store 文件（如 `hot_rank_store.go`、`bloom_store.go`、`checkin_store.go`），有异步消费或定时计算任务的模块在同目录内放置 `consumer.go` 或 `jobs.go`。
 
 ### 1.1 模块内部分层与跨模块协作约束
 
@@ -88,21 +88,28 @@ flowchart LR
 | `internal/transport/` | 传输协议通用能力：`http/response.go`（5 位分段业务错误码、`BizError` 与统一 JSON 响应函数）、`http/middleware/`（TraceID、结构化日志、异常恢复、JWT 鉴权、Redis 滑动窗口限流、Prometheus 指标）、`websocket/`（`handler.go`、`connection.go`、`hub.go`） |
 | `internal/infra/` | 第三方中间件与外部工具客户端封装（`mysql` 含启动自动迁移、`redis` 含连接池/通用 JSON 缓存/限流/分布式锁、`mq` 含 RocketMQ 生产消费封装与全部业务 Topic/事件结构、`minio`、`outbox`、`ffmpeg`、`logger`、`metrics`、`sensitive`） |
 | `internal/pkg/` | 无外部 I/O 状态的通用基础包（`jwt`、`password`、`snowflake`、`pagination`、`tx`、`hotrank`、`media`、`search`） |
-| `internal/modules/` | 9 个按业务领域划分的独立业务模块 |
+| `internal/modules/` | 11 个按 4 层严格单向 DAG 划分的独立业务模块 |
 
-## 3. 九个业务模块排布清单
+## 3. 十一个业务模块排布清单（4 层严格 DAG）
 
-| 模块目录 | 负责业务范围 | 独占数据表 | 允许直接调用的模块 | 模块内标准文件 |
-| :--- | :--- | :--- | :--- | :--- |
-| `internal/modules/user/` | 注册登录、双 Token 续期与注销、个人资料与头像、用户基础信息批量查询、代币余额乐观锁扣减 | `user` | 无 | `routes.go`、`handler.go`、`service.go`、`repository.go`、`session_store.go`、`model.go`、`dto.go` |
-| `internal/modules/upload/` | 图片预签名直传、文件哈希秒传、MinIO 分片预签名直传、断点续传与分片合并、已完成上传任务校验与过期清理 | `upload_task` | 无 | `routes.go`、`handler.go`、`service.go`、`repository.go`、`consumer.go`、`model.go`、`dto.go` |
-| `internal/modules/like/` | 全站统一点赞中心（视频/评论/动态），实时点赞计数缓存、关系校验、滑动窗口聚合刷盘与下游联动 | `like_record`、`like_stat` | 无（通过窄回调通知下游） | `service.go`、`repository.go`、`like_store.go`、`consumer.go`、`model.go`、`dto.go` |
-| `internal/modules/video/` | 稿件发布与编辑、分 P 关联上传任务、消费 FFmpeg 多清晰度 HLS 转码任务、分区与标签、视频详情缓存与布隆防穿透、衰减热榜与统计同步、预约发布、`LIKE` 基础搜索 | `category`、`video`、`video_part`、`video_stat`、`video_stat_event`、`tag`、`video_tag` | `user`、`upload`、`like`（窄接口） | `routes.go`、`handler.go`、`service.go`、`repository.go`、`bloom_store.go`、`hot_rank_store.go`、`consumer.go`、`jobs.go`、`model.go`、`dto.go` |
-| `internal/modules/danmaku/` | 历史弹幕按时间分段缓存拉取、发送弹幕用户级限流、弹幕拉模式批量持久化、热点弹幕计数与 WebSocket 房间广播 | `danmaku` | `video` | `routes.go`、`handler.go`、`service.go`、`repository.go`、`hot_store.go`、`consumer.go`、`model.go`、`dto.go` |
-| `internal/modules/comment/` | 两级楼中楼发表与回复、最热/最新游标分页、点赞接入统一点赞中心、UP 主置顶与点赞标记 | `comment` | `video`、`user`、`like` | `routes.go`、`handler.go`、`service.go`、`repository.go`、`consumer.go`、`model.go`、`dto.go` |
-| `internal/modules/interaction/` | 点赞转发、投币事务、一键三连编排、多收藏夹管理、播放量缓冲与观看历史批量回写、每日签到 Bitmap | `video_interaction`、`favorite_folder`、`favorite_item`、`watch_history`、`user_checkin` | `video`、`user`、`like` | `routes.go`、`handler.go`、`service.go`、`repository.go`、`checkin_store.go`、`play_buffer.go`、`history_store.go`、`consumer.go`、`model.go`、`dto.go` |
-| `internal/modules/social/` | 关注与互关判定、粉丝列表、视频与图文动态、混合模式动态流（普通写扩散/大 V 读扩散）、站内通知、未读计数与互关私信 | `user_follow`、`dynamic_post`、`dynamic_feed`、`notification`、`private_conversation`、`private_message` | `video`、`user`、`comment` | `routes.go`、`handler.go`、`private_handler.go`、`service.go`、`repository.go`、`unread_store.go`、`consumer.go`、`model.go`、`dto.go` |
-| `internal/modules/recommend/` | 行为画像更新、首页轮播图、首页多路召回与曝光去重、相关推荐、全站与分区排行榜 | `user_video_behavior`、`home_banner` | `video` | `routes.go`、`handler.go`、`service.go`、`repository.go`、`profile_store.go`、`consumer.go`、`model.go`、`dto.go` |
+- **Layer 0（基础底座）**：`user`、`upload`、`like`
+- **Layer 1（核心内容）**：`video` → (`user`, `upload`, `like`)
+- **Layer 2（互动与关系）**：`danmaku` → (`video`)；`comment` / `interaction` / `social` → (`user`, `video`, `like`)
+- **Layer 3（聚合消费与触达）**：`message` → (`user`, `social`)；`notification` → (`user`, `video`, `comment`)；`recommend` → (`video`, `interaction`)
+
+| 层级 | 模块目录 | 负责业务范围 | 独占数据表 | 允许直接调用的模块 | 模块内标准文件 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| L0 | `internal/modules/user/` | 注册登录、双 Token 续期与注销、个人资料与头像、用户基础信息批量查询、代币余额乐观锁扣减、每日惰性签到 Bitmap | `user`、`user_checkin` | 无 | `routes.go`、`handler.go`、`service.go`、`repository.go`、`session_store.go`、`checkin_store.go`、`checkin.go`、`model.go`、`dto.go` |
+| L0 | `internal/modules/upload/` | 图片预签名直传、文件哈希秒传、MinIO 分片预签名直传、断点续传与分片合并、已完成上传任务校验与过期清理 | `upload_task` | 无 | `routes.go`、`handler.go`、`service.go`、`repository.go`、`consumer.go`、`model.go`、`dto.go` |
+| L0 | `internal/modules/like/` | 全站统一点赞中心（视频/评论/动态），实时点赞计数缓存、关系校验、滑动窗口聚合刷盘与下游联动（无独立 HTTP 路由，由宿主业务域委托调用） | `like_record`、`like_stat`、`like_stat_event` | 无（通过窄回调通知下游） | `service.go`、`repository.go`、`like_store.go`、`consumer.go`、`model.go`、`dto.go` |
+| L1 | `internal/modules/video/` | 稿件发布与编辑、分 P 关联上传任务、消费 FFmpeg 多清晰度 HLS 转码任务、分区/标签/首页轮播图、视频详情缓存与布隆防穿透、衰减热榜与统计同步、预约发布、推荐召回只读查询、`LIKE` 基础搜索 | `category`、`home_banner`、`video`、`video_part`、`video_stat`、`video_stat_event`、`tag`、`video_tag` | `user`、`upload`、`like`（窄接口） | `routes.go`、`handler.go`、`service.go`、`repository.go`、`bloom_store.go`、`hot_rank_store.go`、`recommend_access.go`、`consumer.go`、`jobs.go`、`model.go`、`dto.go` |
+| L2 | `internal/modules/danmaku/` | 历史弹幕按时间分段缓存拉取、发送弹幕用户级限流、弹幕拉模式批量持久化、热点弹幕计数与 WebSocket 房间广播 | `danmaku` | `video` | `routes.go`、`handler.go`、`service.go`、`repository.go`、`hot_store.go`、`consumer.go`、`model.go`、`dto.go` |
+| L2 | `internal/modules/comment/` | 两级楼中楼发表与回复、最热/最新游标分页、点赞接入统一点赞中心、UP 主置顶与点赞标记 | `comment` | `user`、`video`、`like` | `routes.go`、`handler.go`、`service.go`、`repository.go`、`consumer.go`、`model.go`、`dto.go` |
+| L2 | `internal/modules/interaction/` | 点赞转发、投币事务、一键三连编排、多收藏夹管理、播放量缓冲与观看历史批量回写、近期观看记录查询 | `video_interaction`、`coin_ledger`、`interaction_stat_outbox`、`favorite_folder`、`favorite_item`、`watch_history` | `user`、`video`、`like` | `routes.go`、`handler.go`、`service.go`、`repository.go`、`play_buffer.go`、`history_store.go`、`consumer.go`、`model.go`、`dto.go` |
+| L2 | `internal/modules/social/` | 关注与互关判定、粉丝列表、视频与图文动态、混合模式动态流（普通写扩散/大 V 读扩散）、动态点赞（接入 `like.BizDynamic`） | `user_follow`、`dynamic_post`、`dynamic_inbox`、`social_video_publication` | `user`、`video`、`like` | `routes.go`、`handler.go`、`service.go`、`repository.go`、`follow.go`、`dynamics.go`、`consumer.go`、`model.go`、`dto.go` |
+| L3 | `internal/modules/message/` | 互关一对一文字私信会话、消息幂等发送、历史分页、已读水位线与 `/ws/private-messages` 实时推送 | `private_conversation`、`private_message` | `user`、`social`（互关窄接口） | `routes.go`、`handler.go`、`service.go`、`repository.go`、`model.go`、`dto.go` |
+| L3 | `internal/modules/notification/` | 全站站内通知消费落库、四类未读计数 Hash 缓存、已读标记与通知卡片聚合查询 | `notification` | `user`、`video`、`comment` | `routes.go`、`handler.go`、`service.go`、`repository.go`、`unread_store.go`、`consumer.go`、`model.go`、`dto.go` |
+| L3 | `internal/modules/recommend/` | 行为画像更新、首页多路召回与曝光去重、相关推荐、全站与分区排行榜 | `user_video_behavior` | `video`、`interaction`（观看历史窄接口） | `routes.go`、`handler.go`、`service.go`、`repository.go`、`profile_store.go`、`rankings.go`、`recall.go`、`consumer.go`、`model.go`、`dto.go` |
 
 ## 4. 各层编码与工程规范
 

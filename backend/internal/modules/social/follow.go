@@ -89,6 +89,15 @@ func (s *Service) FollowStatus(ctx context.Context, viewer, target int64) (Follo
 	return states[target], err
 }
 
+// AreMutualFriends 检查两名用户是否已建立互相关注关系，供私信模块鉴权使用。
+func (s *Service) AreMutualFriends(ctx context.Context, viewer, target int64) (bool, error) {
+	state, err := s.FollowStatus(ctx, viewer, target)
+	if err != nil {
+		return false, err
+	}
+	return state.Mutual, nil
+}
+
 // FollowList 游标分页查询指定用户的关注列表或粉丝列表，并附带当前查看者的关注状态。
 func (s *Service) FollowList(ctx context.Context, viewer, target int64, followers bool, p cursorPage) (pageResult[followItem], error) {
 	if _, err := s.users.SocialAccount(ctx, target); err != nil {

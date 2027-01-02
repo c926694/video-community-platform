@@ -2,9 +2,10 @@ package video
 
 import "github.com/gin-gonic/gin"
 
-// RegisterRoutes 按路由组注册分区列表、作者投稿列表、视频检索、详情与创作管理接口。
+// RegisterRoutes 按路由组注册分区列表、首页轮播图、作者投稿列表、视频检索、详情与创作管理接口。
 func RegisterRoutes(router *gin.RouterGroup, h *Handler, auth, optionalAuth, searchLimit gin.HandlerFunc) {
 	router.GET("/categories", h.categories)
+	router.GET("/home/banners", h.banners)
 	router.GET("/users/:id/videos", h.byAuthor)
 
 	videos := router.Group("/videos")

@@ -36,7 +36,5 @@ func RegisterRoutes(api *gin.RouterGroup, h *Handler, auth, optionalAuth, writeL
 	me := api.Group("/users/me", auth)
 	{
 		me.GET("/likes", h.likedVideos)
-		me.GET("/checkin", h.checkinStatus)
-		me.POST("/checkin", h.checkinStatus)
 	}
 }

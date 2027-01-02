@@ -7,20 +7,18 @@ import (
 	"simple_bilibili/backend/internal/infra/minio"
 	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/infra/outbox"
-	"simple_bilibili/backend/internal/modules/comment"
+	"simple_bilibili/backend/internal/modules/like"
 	"simple_bilibili/backend/internal/modules/user"
 	"simple_bilibili/backend/internal/modules/video"
 	"simple_bilibili/backend/internal/pkg/snowflake"
-	ws "simple_bilibili/backend/internal/transport/websocket"
 )
 
-// Service 编排关注关系、混合推拉动态流、站内消息通知、互关私信及社交 Outbox 投递。
+// Service 编排关注关系、混合推拉动态流、动态点赞委托及社交 Outbox 投递。
 type Service struct {
 	repo      Repository           // MySQL 社交单表仓储接口
-	unread    UnreadStore          // Redis 未读通知计数 Hash 存储接口
 	users     *user.Service        // 下层用户服务
 	videos    *video.Service       // 下层视频服务
-	comments  *comment.Service     // 下层评论服务
+	likes     *like.Service        // 统一点赞服务（承接动态点赞）
 	objects   *minio.Client        // 对象存储客户端，用于动态配图转正与回收
 	producer  *mq.Producer         // RocketMQ 生产者
 	outbox    *outbox.Store        // 社交 Outbox 本地消息表存储
@@ -28,18 +26,16 @@ type Service struct {
 	logger    *slog.Logger         // 结构化日志器
 	threshold int                  // 写扩散与读扩散切换的粉丝数阈值
 	wake      chan struct{}        // 唤醒 Outbox 扫描协程的非阻塞信号通道
-	hub       *ws.Hub              // WebSocket 连接中心，用于私信实时推送
 }
 
 // NewService 创建社交模块业务服务实例。
-func NewService(users *user.Service, videos *video.Service, comments *comment.Service, repo Repository, unread UnreadStore, objects *minio.Client, producer *mq.Producer,
-	ids *snowflake.Generator, logger *slog.Logger, threshold int, socialOutbox *outbox.Store, hub *ws.Hub) *Service {
+func NewService(users *user.Service, videos *video.Service, likes *like.Service, repo Repository, objects *minio.Client, producer *mq.Producer,
+	ids *snowflake.Generator, logger *slog.Logger, threshold int, socialOutbox *outbox.Store) *Service {
 	return &Service{
 		repo:      repo,
-		unread:    unread,
 		users:     users,
 		videos:    videos,
-		comments:  comments,
+		likes:     likes,
 		objects:   objects,
 		producer:  producer,
 		ids:       ids,
@@ -47,7 +43,6 @@ func NewService(users *user.Service, videos *video.Service, comments *comment.Se
 		threshold: threshold,
 		wake:      make(chan struct{}, 1),
 		outbox:    socialOutbox,
-		hub:       hub,
 	}
 }
 

@@ -128,6 +128,18 @@ type Repository interface {
 	UpdateStat(ctx context.Context, event mq.VideoStatDelta) (bool, error)
 	// TopHotVideoIDs 按热度排序分倒序查询前 N 个视频 ID。
 	TopHotVideoIDs(ctx context.Context, limit int) ([]int64, error)
+	// ListActiveBanners 查询当前生效时段内的启用首页轮播图列表。
+	ListActiveBanners(ctx context.Context) ([]BannerRecord, error)
+	// RecallMetaByIDs 批量查询候选视频的作者与分区元数据，可选仅保留已发布稿件。
+	RecallMetaByIDs(ctx context.Context, ids []int64, publishedOnly bool) (map[int64]RecallMeta, error)
+	// TagIDsByVideoIDs 批量查询多个视频关联的标签 ID 列表。
+	TagIDsByVideoIDs(ctx context.Context, ids []int64) (map[int64][]int64, error)
+	// RecentVideoIDsByTags 按标签列表倒序召回近期视频 ID。
+	RecentVideoIDsByTags(ctx context.Context, tagIDs []int64, limit int) ([]int64, error)
+	// LatestPublishedIDs 按分区或作者条件倒序召回最新已发布视频 ID。
+	LatestPublishedIDs(ctx context.Context, categoryID int32, authorID int64, limit int) ([]int64, error)
+	// HotScoresByVideoIDs 批量查询候选视频当前记录的热度得分。
+	HotScoresByVideoIDs(ctx context.Context, ids []int64) (map[int64]float64, error)
 }
 
 var _ Repository = (*sqlRepository)(nil)
@@ -700,4 +712,101 @@ func (r *sqlRepository) TopHotVideoIDs(ctx context.Context, limit int) ([]int64,
 	var ids []int64
 	err := r.db.SelectContext(ctx, &ids, "SELECT video_id FROM video_stat ORDER BY hot_score DESC, video_id DESC LIMIT ?", limit)
 	return ids, err
+}
+
+// ListActiveBanners 查询当前生效时段内的启用首页轮播图列表。
+func (r *sqlRepository) ListActiveBanners(ctx context.Context) ([]BannerRecord, error) {
+	rows := []BannerRecord{}
+	err := r.db.SelectContext(ctx, &rows, `SELECT id, title, image_url, link_url, sort_order FROM home_banner
+		WHERE status = 1 AND (starts_at IS NULL OR starts_at <= NOW()) AND (ends_at IS NULL OR ends_at >= NOW())
+		ORDER BY sort_order, id`)
+	return rows, err
+}
+
+// RecallMetaByIDs 批量查询候选视频的作者与分区元数据，可选仅保留已发布稿件。
+func (r *sqlRepository) RecallMetaByIDs(ctx context.Context, ids []int64, publishedOnly bool) (map[int64]RecallMeta, error) {
+	result := make(map[int64]RecallMeta, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	query := "SELECT id, author_id, category_id FROM video WHERE id IN (?)"
+	if publishedOnly {
+		query += " AND status = 3"
+	}
+	var rows []RecallMeta
+	if err := r.selectByIDs(ctx, &rows, query, ids); err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		result[row.ID] = row
+	}
+	return result, nil
+}
+
+// TagIDsByVideoIDs 批量查询多个视频关联的标签 ID 列表。
+func (r *sqlRepository) TagIDsByVideoIDs(ctx context.Context, ids []int64) (map[int64][]int64, error) {
+	result := make(map[int64][]int64, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	var rows []videoTagLink
+	if err := r.selectByIDs(ctx, &rows, "SELECT video_id, tag_id FROM video_tag WHERE video_id IN (?)", ids); err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		result[row.VideoID] = append(result[row.VideoID], row.TagID)
+	}
+	return result, nil
+}
+
+// RecentVideoIDsByTags 按标签列表倒序召回近期视频 ID。
+func (r *sqlRepository) RecentVideoIDsByTags(ctx context.Context, tagIDs []int64, limit int) ([]int64, error) {
+	if len(tagIDs) == 0 {
+		return nil, nil
+	}
+	query, args, err := sqlx.In(`SELECT DISTINCT video_id FROM video_tag FORCE INDEX (idx_video_tag_reverse)
+		WHERE tag_id IN (?) ORDER BY video_id DESC LIMIT ?`, tagIDs, limit)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	err = r.db.SelectContext(ctx, &ids, r.db.Rebind(query), args...)
+	return ids, err
+}
+
+// LatestPublishedIDs 按分区或作者条件倒序召回最新已发布视频 ID。
+func (r *sqlRepository) LatestPublishedIDs(ctx context.Context, categoryID int32, authorID int64, limit int) ([]int64, error) {
+	index := "idx_video_status_published"
+	where := " WHERE status = 3"
+	var args []any
+	if categoryID != 0 {
+		index = "idx_video_category_status_published"
+		where += " AND category_id = ?"
+		args = append(args, categoryID)
+	}
+	if authorID != 0 {
+		index = "idx_video_author_status_published"
+		where += " AND author_id = ?"
+		args = append(args, authorID)
+	}
+	var ids []int64
+	query := "SELECT id FROM video FORCE INDEX (" + index + ")" + where + " ORDER BY published_at DESC, id DESC LIMIT ?"
+	err := r.db.SelectContext(ctx, &ids, query, append(args, limit)...)
+	return ids, err
+}
+
+// HotScoresByVideoIDs 批量查询候选视频当前记录的热度得分。
+func (r *sqlRepository) HotScoresByVideoIDs(ctx context.Context, ids []int64) (map[int64]float64, error) {
+	result := make(map[int64]float64, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	var rows []rankedScoreRow
+	if err := r.selectByIDs(ctx, &rows, "SELECT video_id, hot_score FROM video_stat WHERE video_id IN (?)", ids); err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		result[row.ID] = row.Score
+	}
+	return result, nil
 }

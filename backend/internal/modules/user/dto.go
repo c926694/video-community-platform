@@ -93,6 +93,18 @@ type authResponse struct {
 	JustCheckedIn *bool           `json:"just_checked_in,omitempty"` // 本次登录是否刚触发每日签到奖励
 }
 
+// checkinResponse 表示每日签到面板状态、活跃日历与连续签到天数响应。
+type checkinResponse struct {
+	CheckedInToday bool   `json:"checked_in_today"`       // 今天是否已签到
+	JustCheckedIn  bool   `json:"just_checked_in"`        // 本次访问是否刚触发签到
+	Month          string `json:"month"`                  // 当前年月（YYYY-MM）
+	MonthDays      int    `json:"month_days"`             // 当月自然日总数
+	StreakDays     int    `json:"streak_days"`            // 当前连续签到天数（支持跨月）
+	CheckedDates   []int  `json:"checked_dates"`          // 当月已签到的日期列表（1~31）
+	CoinBalance    int    `json:"coin_balance"`           // 用户当前硬币余额
+	RewardCoins    int    `json:"reward_coins,omitempty"` // 显式触发签到时本次奖励硬币数
+}
+
 // toTokenResponse 将 JWT 双令牌对转换为对外响应结构。
 func toTokenResponse(pair jwt.Pair) tokenResponse {
 	return tokenResponse{

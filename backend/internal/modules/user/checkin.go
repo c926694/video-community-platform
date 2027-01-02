@@ -1,4 +1,4 @@
-package interaction
+package user
 
 import (
 	"context"
@@ -62,7 +62,7 @@ func (s *Service) CheckinStatus(ctx context.Context, userID int64) (checkinRespo
 	if err != nil {
 		return checkinResponse{}, err
 	}
-	balance, err := s.users.CoinBalance(ctx, userID)
+	balance, err := s.CoinBalance(ctx, userID)
 	if err != nil {
 		return checkinResponse{}, err
 	}
@@ -97,7 +97,7 @@ func (s *Service) EnsureDailyCheckin(ctx context.Context, userID int64) (justChe
 		if err != nil || !inserted {
 			return err
 		}
-		balance, err = s.users.ChangeCoins(txCtx, userID, 1)
+		balance, err = s.ChangeCoins(txCtx, userID, 1)
 		justCheckedIn = err == nil
 		return err
 	})

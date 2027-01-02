@@ -2,7 +2,6 @@ package interaction
 
 import (
 	"log/slog"
-	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,7 +13,7 @@ import (
 	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
-// Handler 处理视频互动、收藏夹、观看历史与每日签到相关的 HTTP 请求。
+// Handler 处理视频互动、收藏夹与观看历史相关的 HTTP 请求。
 type Handler struct {
 	service *Service     // 互动业务服务
 	logger  *slog.Logger // 结构化日志器
@@ -199,23 +198,6 @@ func (h *Handler) history(c *gin.Context) {
 // deleteHistory 删除单条或清空全部观看历史接口。
 func (h *Handler) deleteHistory(c *gin.Context) {
 	h.respond(c, nil, h.service.DeleteHistory(c.Request.Context(), identity(c), c.Param("bvid")))
-}
-
-// checkinStatus 查询或显式触发当日惰性签到并返回月度签到日历与连续天数接口。
-func (h *Handler) checkinStatus(c *gin.Context) {
-	ctx := c.Request.Context()
-	userID := identity(c)
-	justCheckedIn, _, err := h.service.EnsureDailyCheckin(ctx, userID)
-	if err != nil {
-		h.respond(c, nil, err)
-		return
-	}
-	result, err := h.service.CheckinStatus(ctx, userID)
-	result.JustCheckedIn = justCheckedIn
-	if result.JustCheckedIn && c.Request.Method == http.MethodPost {
-		result.RewardCoins = 1
-	}
-	h.respond(c, result, err)
 }
 
 // parseFolder 解析并校验收藏夹创建/编辑请求参数。

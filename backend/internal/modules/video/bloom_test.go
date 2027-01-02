@@ -82,7 +82,7 @@ func TestBloomIntegration(t *testing.T) {
 	db.MustExec("INSERT INTO video(id,bv_id,author_id,title,status) VALUES (1,'BVpublic',1,'public',3),(2,'BVprivate',1,'private',1)")
 	repo := NewRepository(db)
 	bloom := NewBloomStore(client)
-	users := user.NewService(user.NewRepository(db), user.NewSessionStore(client), nil, nil, nil, slog.Default())
+	users := user.NewService(user.NewRepository(db), user.NewSessionStore(client), user.NewCheckinStore(client), nil, nil, nil, slog.Default())
 	svc := NewService(repo, bloom, NewHotRankStore(client), client, users, nil, nil, nil, nil, slog.Default(), nil, nil)
 	if bloom.DefinitelyMissing(ctx, "BVpublic") {
 		t.Fatal("未构建时误拦")

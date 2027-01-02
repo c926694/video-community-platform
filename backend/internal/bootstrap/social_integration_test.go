@@ -25,6 +25,8 @@ import (
 	"simple_bilibili/backend/internal/config"
 	"simple_bilibili/backend/internal/infra/mq"
 	"simple_bilibili/backend/internal/infra/outbox"
+	"simple_bilibili/backend/internal/modules/message"
+	"simple_bilibili/backend/internal/modules/notification"
 	"simple_bilibili/backend/internal/modules/social"
 	"simple_bilibili/backend/internal/pkg/snowflake"
 	"simple_bilibili/backend/internal/pkg/tx"
@@ -166,9 +168,9 @@ func verifyPrivateMessages(t *testing.T, c userIntegration, sender, receiver, ou
 		"recipient_id": receiver.User.ID, "content": "未经互关的消息", "client_message_id": "blocked",
 	}, 10003, nil)
 	conn := connect()
-	send := func(clientID, content string) social.PrivateMessage {
+	send := func(clientID, content string) message.PrivateMessage {
 		t.Helper()
-		var result social.PrivateMessage
+		var result message.PrivateMessage
 		c.call(t, http.MethodPost, base+"/messages", sender.Access, map[string]string{
 			"recipient_id": receiver.User.ID, "content": content, "client_message_id": clientID,
 		}, 0, &result)
@@ -184,7 +186,7 @@ func verifyPrivateMessages(t *testing.T, c userIntegration, sender, receiver, ou
 	}
 	second := send("second", "离线消息")
 	conv := base + "/conversations/" + strconv.FormatInt(first.ConversationID, 10)
-	var page socialPage[social.PrivateMessage]
+	var page socialPage[message.PrivateMessage]
 	c.call(t, http.MethodGet, conv+"/messages?page_size=1", outsider.Access, nil, 10003, nil)
 	c.call(t, http.MethodGet, conv+"/messages?page_size=1", receiver.Access, nil, 0, &page)
 	if len(page.Items) != 1 || page.Items[0].ID != second.ID || page.NextCursor == "" {
@@ -498,7 +500,7 @@ func verifySocialNotifications(t *testing.T, c userIntegration, app *App, cfg co
 	if err != nil || fields["1"] != "1" || fields["2"] != "1" || fields["3"] != "2" || fields["4"] != "2" {
 		t.Fatalf("Redis 未读分类返回 %v，%v", fields, err)
 	}
-	var list socialPage[social.NotificationItem]
+	var list socialPage[notification.NotificationItem]
 	c.call(t, http.MethodGet, notificationsURL+"?type=1", author.Access, nil, 0, &list)
 	if list.Total != 1 || len(list.Items) != 1 || list.Items[0].Sender == nil || list.Items[0].Video == nil ||
 		list.Items[0].Video.BVID != first.BVID || list.Items[0].Content != "第一条评论" {
@@ -574,7 +576,7 @@ func verifyNotificationReplay(t *testing.T, c userIntegration, app *App, receive
 		ID: row.ID, ReceiverID: row.ReceiverID, SenderID: row.SenderID, NotifyType: 3, Content: row.Content, CreatedAt: row.CreatedAt,
 	}
 	// 直接等待同一条消息处理完成，再检查数据库和缓存。
-	if err := app.Modules.Social.SaveNotification(t.Context(), event); err != nil {
+	if err := app.Modules.Notification.SaveNotification(t.Context(), event); err != nil {
 		t.Fatal(err)
 	}
 	var unread struct{ Total int }
@@ -582,7 +584,7 @@ func verifyNotificationReplay(t *testing.T, c userIntegration, app *App, receive
 	if unread.Total != 0 {
 		t.Fatalf("通知重投后未读数为 %d", unread.Total)
 	}
-	var list socialPage[social.NotificationItem]
+	var list socialPage[notification.NotificationItem]
 	c.call(t, http.MethodGet, notificationsURL+"?type=", receiver.Access, nil, 0, &list)
 	if list.Total != wantTotal {
 		t.Fatalf("通知重投后消息总数为 %d，期望 %d", list.Total, wantTotal)

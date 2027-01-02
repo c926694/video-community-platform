@@ -7,6 +7,15 @@ import (
 	"simple_bilibili/backend/internal/pkg/pagination"
 )
 
+// Banner 表示接口返回的首页轮播图展示项。
+type Banner struct {
+	ID        int64  `json:"id,string"`  // 轮播图主键 ID
+	Title     string `json:"title"`      // 轮播图标题
+	ImageURL  string `json:"image_url"`  // 轮播图图片地址
+	LinkURL   string `json:"link_url"`   // 点击跳转链接地址
+	SortOrder int    `json:"sort_order"` // 展示排序权重
+}
+
 // Detail 表示对外提供的视频及作者昵称简要信息。
 type Detail struct {
 	ID             int64  // 视频主键 ID
@@ -154,4 +163,19 @@ func toVideoItem(row video, stat statistic, authors map[int64]user.PublicSummary
 		}
 	}
 	return item
+}
+
+// toBanners 将数据库轮播图记录列表转换为接口响应结构列表。
+func toBanners(rows []BannerRecord) []Banner {
+	items := make([]Banner, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, Banner{
+			ID:        row.ID,
+			Title:     row.Title,
+			ImageURL:  row.ImageURL,
+			LinkURL:   row.LinkURL,
+			SortOrder: row.SortOrder,
+		})
+	}
+	return items
 }

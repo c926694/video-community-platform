@@ -17,6 +17,7 @@ func (a *App) registerConsumers(ctx context.Context, group *errgroup.Group) {
 	group.Go(func() error { return a.Modules.Interaction.Run(ctx, a.messaging, a.metrics) })
 	group.Go(func() error { return a.Modules.Comment.Run(ctx) })
 	group.Go(func() error { return a.Modules.Social.Run(ctx, a.messaging, a.metrics) })
+	group.Go(func() error { return a.Modules.Notification.Run(ctx, a.messaging, a.metrics) })
 	group.Go(func() error { return a.Modules.Recommend.RunBehavior(ctx, a.messaging) })
 	group.Go(func() error { return a.Modules.Upload.RunCleanup(ctx, a.Modules.Video.ReferencedRawKeys) })
 }

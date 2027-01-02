@@ -40,16 +40,16 @@ func (s *Service) consumeBehaviors(ctx context.Context, messages []mq.Message) e
 		return nil
 	}
 
-	// 2. 分别批量查询视频分区与标签特征，避免在事务内持锁执行外部 IO。
+	// 2. 通过视频模块分别批量查询视频分区与标签特征，避免在事务内持锁执行外部 IO。
 	ids := make([]int64, 0, len(videoIDs))
 	for id := range videoIDs {
 		ids = append(ids, id)
 	}
-	videos, err := s.repo.VideosByIDs(ctx, ids, false)
+	videos, err := s.videos.RecallVideosByIDs(ctx, ids, false)
 	if err != nil {
 		return err
 	}
-	tags, err := s.repo.TagsByVideoIDs(ctx, ids)
+	tags, err := s.videos.TagIDsByVideoIDs(ctx, ids)
 	if err != nil {
 		return err
 	}

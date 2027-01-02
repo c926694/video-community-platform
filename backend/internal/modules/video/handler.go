@@ -34,6 +34,12 @@ func (h *Handler) categories(c *gin.Context) {
 	h.respond(c, data, err)
 }
 
+// banners 处理首页轮播图配置列表查询请求。
+func (h *Handler) banners(c *gin.Context) {
+	data, err := h.service.Banners(c.Request.Context())
+	h.respond(c, data, err)
+}
+
 // list 处理公开视频列表查询请求。
 func (h *Handler) list(c *gin.Context) {
 	filter, ok := listQuery(c, pagination.Latest, false)
