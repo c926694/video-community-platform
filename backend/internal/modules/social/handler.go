@@ -14,17 +14,21 @@ import (
 	"simple_bilibili/backend/internal/transport/http/middleware"
 )
 
+// Handler 处理关注、动态流、站内通知与私信相关的 HTTP 与 WebSocket 请求。
 type Handler struct {
-	service *Service
-	logger  *slog.Logger
+	service *Service     // 社交业务服务
+	logger  *slog.Logger // 结构化日志器
 }
 
+// NewHandler 创建社交模块 HTTP 处理器实例。
 func NewHandler(service *Service, logger *slog.Logger) *Handler {
 	return &Handler{service: service, logger: logger}
 }
 
+// viewer 从 Gin 上下文读取当前登录用户 ID，未登录返回 0。
 func viewer(c *gin.Context) int64 { return c.GetInt64(middleware.UserIDKey) }
 
+// pathID 解析并校验路径参数中的正整型 ID。
 func pathID(c *gin.Context) (int64, bool) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -34,6 +38,7 @@ func pathID(c *gin.Context) (int64, bool) {
 	return id, true
 }
 
+// pageInput 解析并校验指定业务域下的游标分页参数。
 func pageInput(c *gin.Context, scope string) (cursorPage, bool) {
 	size, err := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 	after, cursorErr := readCursor(c.Query("cursor"), scope)
@@ -44,6 +49,7 @@ func pageInput(c *gin.Context, scope string) (cursorPage, bool) {
 	return cursorPage{Size: size, Scope: scope, After: after}, true
 }
 
+// dynamicType 解析动态筛选类型查询参数（all/video/text）。
 func dynamicType(c *gin.Context) (uint8, bool) {
 	switch c.DefaultQuery("type", "all") {
 	case "all":
@@ -58,6 +64,7 @@ func dynamicType(c *gin.Context) (uint8, bool) {
 	}
 }
 
+// respond 统一输出成功结果或映射业务/内部错误。
 func (h *Handler) respond(c *gin.Context, data any, err error) {
 	if err == nil {
 		httptransport.OK(c, data)
@@ -66,6 +73,7 @@ func (h *Handler) respond(c *gin.Context, data any, err error) {
 	httptransport.ErrorWithLogger(c, h.logger, err)
 }
 
+// follow 返回关注或取消关注目标用户的处理器。
 func (h *Handler) follow(wanted bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if id, ok := pathID(c); ok {
@@ -75,6 +83,7 @@ func (h *Handler) follow(wanted bool) gin.HandlerFunc {
 	}
 }
 
+// followStatus 查询当前用户与目标用户之间的单向/互关状态接口。
 func (h *Handler) followStatus(c *gin.Context) {
 	if id, ok := pathID(c); ok {
 		data, err := h.service.FollowStatus(c.Request.Context(), viewer(c), id)
@@ -82,6 +91,7 @@ func (h *Handler) followStatus(c *gin.Context) {
 	}
 }
 
+// followList 返回游标分页查询关注列表或粉丝列表的处理器。
 func (h *Handler) followList(followers bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, ok := pathID(c)
@@ -97,6 +107,7 @@ func (h *Handler) followList(followers bool) gin.HandlerFunc {
 	}
 }
 
+// createDynamic 发布图文动态接口：校验文案长度与配图列表、执行敏感词脱敏并写入动态。
 func (h *Handler) createDynamic(c *gin.Context) {
 	var input dynamicInput
 	if c.ShouldBindJSON(&input) != nil {
@@ -122,12 +133,14 @@ func (h *Handler) createDynamic(c *gin.Context) {
 	h.respond(c, data, err)
 }
 
+// deleteDynamic 删除本人动态及其收件箱索引接口。
 func (h *Handler) deleteDynamic(c *gin.Context) {
 	if id, ok := pathID(c); ok {
 		h.respond(c, nil, h.service.DeleteDynamic(c.Request.Context(), viewer(c), id))
 	}
 }
 
+// feed 游标分页查询关注流动态接口：支持按类型与指定 UP 主筛选。
 func (h *Handler) feed(c *gin.Context) {
 	kind, ok := dynamicType(c)
 	if !ok {
@@ -151,6 +164,7 @@ func (h *Handler) feed(c *gin.Context) {
 	h.respond(c, data, err)
 }
 
+// userDynamics 游标分页查询指定用户个人空间动态列表接口。
 func (h *Handler) userDynamics(c *gin.Context) {
 	id, ok := pathID(c)
 	if !ok {
@@ -168,11 +182,13 @@ func (h *Handler) userDynamics(c *gin.Context) {
 	h.respond(c, data, err)
 }
 
+// unread 查询当前用户各分类站内通知未读数接口。
 func (h *Handler) unread(c *gin.Context) {
 	data, err := h.service.Unread(c.Request.Context(), viewer(c))
 	h.respond(c, data, err)
 }
 
+// notifications 游标分页查询当前用户站内通知列表接口。
 func (h *Handler) notifications(c *gin.Context) {
 	var kind uint64
 	if raw := c.Query("type"); raw != "" {
@@ -192,6 +208,7 @@ func (h *Handler) notifications(c *gin.Context) {
 	h.respond(c, data, err)
 }
 
+// read 标记站内通知为已读接口：支持单条、按分类或全部已读三选一。
 func (h *Handler) read(c *gin.Context) {
 	var input readInput
 	if c.ShouldBindJSON(&input) != nil {

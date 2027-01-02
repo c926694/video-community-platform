@@ -15,6 +15,7 @@ import (
 	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
+// Run 启动动态写扩散消费者、站内通知消费者以及社交 Outbox 定时扫描投递协程。
 func (s *Service) Run(ctx context.Context, cfg config.RocketMQ, recorder *metrics.Recorder) error {
 	group, ctx := errgroup.WithContext(ctx)
 	for _, stream := range []struct {
@@ -55,6 +56,7 @@ func (s *Service) Run(ctx context.Context, cfg config.RocketMQ, recorder *metric
 	return group.Wait()
 }
 
+// flushOutbox 扫描社交 Outbox 表，执行配图回收或向 RocketMQ 投递定时/即时事件并在确认后删除记录。
 func (s *Service) flushOutbox(ctx context.Context) error {
 	const batchSize = 100
 	for {
@@ -90,6 +92,7 @@ func (s *Service) flushOutbox(ctx context.Context) error {
 	}
 }
 
+// fanoutBatch 批量消费动态分发事件，对视频首发先幂等创建投稿动态再推送至粉丝收件箱。
 func (s *Service) fanoutBatch(ctx context.Context, messages []mq.Message) error {
 	for _, msg := range messages {
 		var event mq.DynamicFanoutEvent
@@ -115,8 +118,9 @@ func (s *Service) fanoutBatch(ctx context.Context, messages []mq.Message) error 
 	return nil
 }
 
+// fanout 对粉丝数低于阈值的普通作者按 250 人分批写入粉丝收件箱，大 V 跳过写扩散。
 func (s *Service) fanout(ctx context.Context, id int64) error {
-	row, err := s.store.dynamic(ctx, id)
+	row, err := s.findDynamic(ctx, id)
 	if errors.Is(err, httptransport.ErrDynamicNotFound) {
 		return nil
 	}
@@ -136,7 +140,7 @@ func (s *Service) fanout(ctx context.Context, id int64) error {
 	var cursor *position
 	const batchSize = 250
 	for {
-		follows, err := s.store.followerBatch(ctx, row.UserID, cursor, batchSize)
+		follows, err := s.repo.FindFollowerBatch(ctx, row.UserID, cursor, batchSize)
 		if err != nil {
 			return err
 		}
@@ -147,7 +151,7 @@ func (s *Service) fanout(ctx context.Context, id int64) error {
 		for _, follow := range follows {
 			ids = append(ids, follow.Follower)
 		}
-		if err := s.store.insertInbox(ctx, row, ids); err != nil {
+		if err := s.repo.InsertInboxBatch(ctx, row, ids); err != nil {
 			return err
 		}
 		last := follows[len(follows)-1].position
@@ -158,6 +162,7 @@ func (s *Service) fanout(ctx context.Context, id int64) error {
 	}
 }
 
+// notificationBatch 批量消费站内通知消息并幂等写入数据库及未读缓存。
 func (s *Service) notificationBatch(ctx context.Context, messages []mq.Message) error {
 	for _, msg := range messages {
 		var event mq.NotificationEvent

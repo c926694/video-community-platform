@@ -14,32 +14,53 @@ import (
 	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
+// Service 编排视频点赞委托、投币、一键三连、多收藏夹、观看历史、播放削峰与每日惰性签到。
 type Service struct {
-	users         *user.Service
-	videos        *video.Service
-	likes         *like.Service
-	store         *Store
-	publisher     *mq.Producer
-	outbox        *outbox.Store
-	behavior      *mq.BehaviorPublisher
-	ids           *snowflake.Generator
-	logger        *slog.Logger
-	wake          chan struct{}
-	dailyCheckins dailyCheckins
+	users         *user.Service         // 下层用户服务，用于余额扣减与行锁
+	videos        *video.Service        // 下层视频服务，用于校验视频公开状态与摘要拼装
+	likes         *like.Service         // 统一点赞服务
+	repo          Repository            // MySQL 互动单表仓储接口
+	checkinStore  CheckinStore          // Redis 月度签到 Bitmap 存储接口
+	playBuffer    PlayBufferStore       // Redis 播放量与分享去重缓冲接口
+	historyStore  HistoryStore          // Redis 观看历史热缓存与删除标记接口
+	publisher     *mq.Producer          // RocketMQ 生产者
+	outbox        *outbox.Store         // 社交事件 Outbox 存储
+	behavior      *mq.BehaviorPublisher // 推荐行为异步投递器
+	ids           *snowflake.Generator  // Snowflake 主键生成器
+	logger        *slog.Logger          // 结构化日志器
+	wake          chan struct{}         // 唤醒互动统计 Outbox 投递协程的信号通道
+	dailyCheckins dailyCheckins         // 进程内当日已签到用户快速命中集合
 }
 
-func NewService(users *user.Service, videos *video.Service, likes *like.Service, store *Store, publisher *mq.Producer, behavior *mq.BehaviorPublisher, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
-	return &Service{users: users, videos: videos, likes: likes, store: store, publisher: publisher, behavior: behavior, ids: ids, logger: logger, wake: make(chan struct{}, 1), outbox: socialOutbox}
+// NewService 创建互动模块业务服务实例。
+func NewService(users *user.Service, videos *video.Service, likes *like.Service, repo Repository, checkinStore CheckinStore, playBuffer PlayBufferStore, historyStore HistoryStore, publisher *mq.Producer, behavior *mq.BehaviorPublisher, ids *snowflake.Generator, logger *slog.Logger, socialOutbox *outbox.Store) *Service {
+	return &Service{
+		users:        users,
+		videos:       videos,
+		likes:        likes,
+		repo:         repo,
+		checkinStore: checkinStore,
+		playBuffer:   playBuffer,
+		historyStore: historyStore,
+		publisher:    publisher,
+		behavior:     behavior,
+		ids:          ids,
+		logger:       logger,
+		wake:         make(chan struct{}, 1),
+		outbox:       socialOutbox,
+	}
 }
 
+// writeInteraction 在单个事务中执行互动写操作，提交成功后非阻塞唤醒统计 Outbox 投递。
 func (s *Service) writeInteraction(ctx context.Context, run func(context.Context) error) error {
-	err := s.store.inTransaction(ctx, run)
+	err := s.repo.InTransaction(ctx, run)
 	if err == nil {
 		s.wakeOutbox()
 	}
 	return err
 }
 
+// wakeOutbox 非阻塞发送互动统计待发唤醒信号。
 func (s *Service) wakeOutbox() {
 	select {
 	case s.wake <- struct{}{}:
@@ -47,28 +68,39 @@ func (s *Service) wakeOutbox() {
 	}
 }
 
-func (s *Service) delta(ctx context.Context, videoID int64, like, coin, favorite, share int) error {
-	if like == 0 && coin == 0 && favorite == 0 && share == 0 {
+// delta 在事务内写入一条非零的互动统计待投递增量记录。
+func (s *Service) delta(ctx context.Context, videoID int64, likeDelta, coinDelta, favoriteDelta, shareDelta int) error {
+	if likeDelta == 0 && coinDelta == 0 && favoriteDelta == 0 && shareDelta == 0 {
 		return nil
 	}
-	return s.store.saveDelta(ctx, mq.VideoStatDelta{EventID: s.ids.Next(), VideoID: videoID,
-		LikeDelta: int64(like), CoinDelta: int64(coin), FavoriteDelta: int64(favorite), ShareDelta: int64(share)})
+	return s.repo.InsertStatOutbox(ctx, mq.VideoStatDelta{
+		EventID:       s.ids.Next(),
+		VideoID:       videoID,
+		LikeDelta:     int64(likeDelta),
+		CoinDelta:     int64(coinDelta),
+		FavoriteDelta: int64(favoriteDelta),
+		ShareDelta:    int64(shareDelta),
+	})
 }
 
+// State 汇总查询登录用户对指定视频的点赞、投币、收藏夹、硬币余额与最近观看进度。
 func (s *Service) State(ctx context.Context, userID int64, bvid string) (stateResponse, error) {
-	video, err := s.videos.PublishedVideo(ctx, bvid)
+	// 1. 校验目标视频已公开发布。
+	published, err := s.videos.PublishedVideo(ctx, bvid)
 	if err != nil {
 		return stateResponse{}, err
 	}
-	liked, err := s.likes.IsLiked(ctx, like.BizVideo, userID, video.ID)
+
+	// 2. 分别读取点赞状态、投币累计、所属收藏夹、账户余额与观看续播进度。
+	liked, err := s.likes.IsLiked(ctx, like.BizVideo, userID, published.ID)
 	if err != nil {
 		return stateResponse{}, err
 	}
-	row, err := s.store.interaction(ctx, userID, video.ID)
+	row, err := s.repo.FindInteraction(ctx, userID, published.ID)
 	if err != nil {
 		return stateResponse{}, err
 	}
-	folders, err := s.store.favoriteIDs(ctx, userID, video.ID)
+	folders, err := s.repo.FindFavoriteFolderIDs(ctx, userID, published.ID)
 	if err != nil {
 		return stateResponse{}, err
 	}
@@ -76,12 +108,18 @@ func (s *Service) State(ctx context.Context, userID int64, bvid string) (stateRe
 	if err != nil {
 		return stateResponse{}, err
 	}
-	// 进度与历史接口采用相同的热数据及删除标记。
-	progress, err := s.progressForVideo(ctx, userID, video.ID)
+	progress, err := s.progressForVideo(ctx, userID, published.ID)
 	if err != nil {
 		return stateResponse{}, err
 	}
-	return stateResponse{Liked: liked, CoinCount: row.CoinCount, Favorited: len(folders) > 0, FolderIDs: stringIDs(folders), Balance: balance, Progress: progress}, nil
+	return stateResponse{
+		Liked:     liked,
+		CoinCount: row.CoinCount,
+		Favorited: len(folders) > 0,
+		FolderIDs: stringIDs(folders),
+		Balance:   balance,
+		Progress:  progress,
+	}, nil
 }
 
 // Like 委托统一点赞模块执行视频点赞或取消点赞，不在接口热路径同步写库。
@@ -126,65 +164,68 @@ func (s *Service) LikedVideos(ctx context.Context, userID int64, p page) (likedV
 	}, nil
 }
 
+// Coin 执行视频投币：锁定账户、按请求 ID 幂等防重、扣减硬币、记录流水并写入统计 Outbox。
 func (s *Service) Coin(ctx context.Context, userID int64, bvid string, count int, request string) (coinResponse, error) {
-	video, err := s.videos.PublishedVideo(ctx, bvid)
+	published, err := s.videos.PublishedVideo(ctx, bvid)
 	if err != nil {
 		return coinResponse{}, err
 	}
-	if video.AuthorID == userID {
+	if published.AuthorID == userID {
 		return coinResponse{}, httptransport.ErrCannotCoinOwnVideo
 	}
 	var result coinResponse
 	var debited bool
-	err = s.writeInteraction(ctx, func(ctx context.Context) error {
-		// 同一账户的扣款串行读取投币额度与请求流水。
-		if err := s.users.LockForUpdate(ctx, userID); err != nil {
+	err = s.writeInteraction(ctx, func(txCtx context.Context) error {
+		// 1. 锁定账户串行校验投币额度与幂等请求流水。
+		if err := s.users.LockForUpdate(txCtx, userID); err != nil {
 			return err
 		}
-		row, err := s.store.interaction(ctx, userID, video.ID)
+		row, err := s.repo.FindInteraction(txCtx, userID, published.ID)
 		if err != nil {
 			return err
 		}
-		ledger, exists, err := s.store.ledger(ctx, userID, request)
+		ledger, exists, err := s.repo.FindLedger(txCtx, userID, request)
 		if err != nil {
 			return err
 		}
 		if exists {
-			if ledger.VideoID != video.ID || ledger.CoinCount != count {
+			if ledger.VideoID != published.ID || ledger.CoinCount != count {
 				return httptransport.ErrInvalidParams
 			}
-			result = coinResponse{row.CoinCount, ledger.CoinCount, ledger.BalanceAfter}
+			result = coinResponse{CoinCount: row.CoinCount, AddedCoins: ledger.CoinCount, Balance: ledger.BalanceAfter}
 			return nil
 		}
 		if row.CoinCount+count > 2 {
 			return httptransport.ErrCoinLimitReached
 		}
-		// 同一事务完成扣币、流水和统计待投递记录。
-		result.Balance, err = s.debit(ctx, userID, video.ID, count, request)
+
+		// 2. 同事务扣币、记流水、更新累计投币数并写入统计 Outbox。
+		result.Balance, err = s.debit(txCtx, userID, published.ID, count, request)
 		if err != nil {
 			return err
 		}
 		row.CoinCount += count
 		result.CoinCount, result.AddedCoins = row.CoinCount, count
-		if err := s.store.saveCoinCount(ctx, s.ids.Next(), userID, video.ID, row.CoinCount); err != nil {
+		if err := s.repo.SaveCoinCount(txCtx, s.ids.Next(), userID, published.ID, row.CoinCount); err != nil {
 			return err
 		}
 		debited = true
-		return s.delta(ctx, video.ID, 0, count, 0, 0)
+		return s.delta(txCtx, published.ID, 0, count, 0, 0)
 	})
 	// 旧请求的回执包含原投币量，只有本次扣款才记录行为。
 	if err == nil && debited {
-		s.behavior.Report(ctx, userID, video.ID, mq.BehaviorCoin)
+		s.behavior.Report(ctx, userID, published.ID, mq.BehaviorCoin)
 	}
 	return result, err
 }
 
+// debit 在当前事务内扣减用户硬币余额并写入对应的投币流水记录。
 func (s *Service) debit(ctx context.Context, userID, videoID int64, count int, request string) (int, error) {
 	balance, err := s.users.ChangeCoins(ctx, userID, -count)
 	if err != nil {
 		return balance, err
 	}
-	if err := s.store.addLedger(ctx, s.ids.Next(), userID, videoID, request, count, balance); err != nil {
+	if err := s.repo.InsertLedger(ctx, s.ids.Next(), userID, videoID, request, count, balance); err != nil {
 		return 0, err
 	}
 	return balance, nil
@@ -198,33 +239,31 @@ func (s *Service) Triple(ctx context.Context, userID int64, bvid, request string
 	}
 	result := tripleResponse{Favorited: true}
 	// 1. 在 MySQL 事务内完成强一致的投币扣款与收藏夹写入。
-	err = s.writeInteraction(ctx, func(ctx context.Context) error {
+	err = s.writeInteraction(ctx, func(txCtx context.Context) error {
 		if published.AuthorID != userID {
-			// 三连有资格扣款时，沿用投币的账户与互动记录写入顺序。
-			if err := s.users.LockForUpdate(ctx, userID); err != nil {
+			if err := s.users.LockForUpdate(txCtx, userID); err != nil {
 				return err
 			}
 		}
-		row, err := s.store.interaction(ctx, userID, published.ID)
+		row, err := s.repo.FindInteraction(txCtx, userID, published.ID)
 		if err != nil {
 			return err
 		}
-		// 已收藏的视频保留其收藏夹，首次收藏才使用默认夹。
-		folders, err := s.favoriteForTriple(ctx, userID, published.ID)
+		folders, err := s.favoriteForTriple(txCtx, userID, published.ID)
 		if err != nil {
 			return err
 		}
 		result.FolderIDs, result.FavoriteDelta = folders.FolderIDs, folders.Delta
 		// 自己的视频和余额不足只跳过投币，赞与藏仍提交。
-		if err := s.coinForTriple(ctx, userID, published, request, &row, &result); err != nil {
+		if err := s.coinForTriple(txCtx, userID, published, request, &row, &result); err != nil {
 			return err
 		}
 		if result.AddedCoins > 0 {
-			if err := s.store.saveCoinCount(ctx, s.ids.Next(), userID, published.ID, result.CoinCount); err != nil {
+			if err := s.repo.SaveCoinCount(txCtx, s.ids.Next(), userID, published.ID, result.CoinCount); err != nil {
 				return err
 			}
 		}
-		return s.delta(ctx, published.ID, 0, result.AddedCoins, result.FavoriteDelta, 0)
+		return s.delta(txCtx, published.ID, 0, result.AddedCoins, result.FavoriteDelta, 0)
 	})
 	if err != nil {
 		return result, err
@@ -252,8 +291,9 @@ func (s *Service) Triple(ctx context.Context, userID int64, bvid, request string
 	return result, nil
 }
 
+// coinForTriple 执行一键三连中的补足投币子步骤，自投或余额不足时优雅跳过并记录原因。
 func (s *Service) coinForTriple(ctx context.Context, userID int64, published video.PublishedVideo, request string, row *interactionRow, result *tripleResponse) error {
-	ledger, exists, err := s.store.ledger(ctx, userID, request)
+	ledger, exists, err := s.repo.FindLedger(ctx, userID, request)
 	if err != nil {
 		return err
 	}

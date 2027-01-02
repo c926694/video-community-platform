@@ -3,38 +3,23 @@ package interaction
 import (
 	"context"
 	"encoding/binary"
-	"errors"
-	"fmt"
 	"math/bits"
 	"sync"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 )
-
-const bitmapTTL = 93 * 24 * time.Hour
-
-type checkinResponse struct {
-	CheckedInToday bool   `json:"checked_in_today"`
-	JustCheckedIn  bool   `json:"just_checked_in"`
-	Month          string `json:"month"`
-	MonthDays      int    `json:"month_days"`
-	StreakDays     int    `json:"streak_days"`
-	CheckedDates   []int  `json:"checked_dates"`
-	CoinBalance    int    `json:"coin_balance"`
-	RewardCoins    int    `json:"reward_coins,omitempty"`
-}
 
 var shanghaiLocation = sync.OnceValues(func() (*time.Location, error) {
 	return time.LoadLocation("Asia/Shanghai")
 })
 
+// dailyCheckins 保存当前进程内当日已完成签到的用户集合，避免重复访问 Redis。
 type dailyCheckins struct {
-	mu    sync.RWMutex
-	date  string
-	users map[int64]struct{}
+	mu    sync.RWMutex       // 保护日期与用户集合的并发读写
+	date  string             // 当前缓存对应的上海自然日（YYYY-MM-DD）
+	users map[int64]struct{} // 当日已确认签到的用户 ID 集合
 }
 
+// contains 判断指定用户在当日进程内缓存中是否已标记签到。
 func (d *dailyCheckins) contains(date string, userID int64) bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -42,6 +27,7 @@ func (d *dailyCheckins) contains(date string, userID int64) bool {
 	return d.date == date && exists
 }
 
+// remember 将用户记入当日进程内签到集合，跨日时整体切换为新集合。
 func (d *dailyCheckins) remember(date string, userID int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -56,6 +42,7 @@ func (d *dailyCheckins) remember(date string, userID int64) {
 	d.users[userID] = struct{}{}
 }
 
+// shanghaiNow 返回当前 Asia/Shanghai 时区时间。
 func shanghaiNow() (time.Time, error) {
 	location, err := shanghaiLocation()
 	if err != nil {
@@ -64,14 +51,12 @@ func shanghaiNow() (time.Time, error) {
 	return time.Now().In(location), nil
 }
 
-func bitmapKey(userID int64, month time.Time) string {
-	return fmt.Sprintf("checkin:{%d}:%s", userID, month.Format("200601"))
-}
-
+// monthStart 返回指定日期所在自然月的月初零点时间。
 func monthStart(day time.Time) time.Time {
 	return time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, day.Location())
 }
 
+// CheckinStatus 查询用户的月度签到日历、累计天数、连续签到天数与当前硬币余额。
 func (s *Service) CheckinStatus(ctx context.Context, userID int64) (checkinResponse, error) {
 	day, err := shanghaiNow()
 	if err != nil {
@@ -84,7 +69,7 @@ func (s *Service) CheckinStatus(ctx context.Context, userID int64) (checkinRespo
 	return s.checkinStatusAt(ctx, userID, day, balance)
 }
 
-// EnsureDailyCheckin 按上海日期为当天首次访问的用户发放硬币。
+// EnsureDailyCheckin 按上海自然日执行惰性签到，当天首次访问时发放 1 枚硬币并置位月度 Bitmap。
 func (s *Service) EnsureDailyCheckin(ctx context.Context, userID int64) (justCheckedIn bool, balance int, err error) {
 	day, err := shanghaiNow()
 	if err != nil {
@@ -94,7 +79,8 @@ func (s *Service) EnsureDailyCheckin(ctx context.Context, userID int64) (justChe
 	if s.dailyCheckins.contains(date, userID) {
 		return false, 0, nil
 	}
-	// 1. 月度位图只有四字节，一次读取即可区分缺键和当日未置位。
+
+	// 1. 读取月度 4 字节位图，已置位时记入本地集合直接返回。
 	month := monthStart(day)
 	payload, err := s.monthBitmap(ctx, userID, month)
 	if err != nil {
@@ -104,14 +90,14 @@ func (s *Service) EnsureDailyCheckin(ctx context.Context, userID int64) (justChe
 		s.dailyCheckins.remember(date, userID)
 		return false, 0, nil
 	}
-	// 2. 并发首访由用户与日期唯一键裁决，只有首次写入者发奖。
-	err = s.store.inTransaction(ctx, func(ctx context.Context) error {
-		// 唯一日期记录负责去重，签到与奖励在同一事务提交。
-		inserted, err := s.store.insertCheckin(ctx, s.ids.Next(), userID, date)
+
+	// 2. 并发首访由 (user_id, checkin_date) 唯一键裁决，只有首次写入者同事务发奖。
+	err = s.repo.InTransaction(ctx, func(txCtx context.Context) error {
+		inserted, err := s.repo.InsertCheckin(txCtx, s.ids.Next(), userID, date)
 		if err != nil || !inserted {
 			return err
 		}
-		balance, err = s.users.ChangeCoins(ctx, userID, 1)
+		balance, err = s.users.ChangeCoins(txCtx, userID, 1)
 		justCheckedIn = err == nil
 		return err
 	})
@@ -119,23 +105,15 @@ func (s *Service) EnsureDailyCheckin(ctx context.Context, userID int64) (justChe
 		return false, 0, err
 	}
 
-	// 3. 重试也修复缓存。若事务期间键被淘汰，先恢复完整月份，再原子置位。
-	key := bitmapKey(userID, month)
-	offset := int64(day.Day() - 1)
-	_, err = s.store.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.SetNX(ctx, key, payload, bitmapTTL)
-		pipe.SetBit(ctx, key, offset, 1)
-		pipe.Expire(ctx, key, bitmapTTL)
-		return nil
-	})
-	if err != nil {
+	// 3. 事务提交后更新月度 Bitmap（键被淘汰时先回填整月再置位）并记入进程内集合。
+	if err := s.checkinStore.MarkDayCheckedIn(ctx, userID, month, payload, int64(day.Day()-1)); err != nil {
 		return false, 0, err
 	}
 	s.dailyCheckins.remember(date, userID)
 	return justCheckedIn, balance, nil
 }
 
-// checkinStatusAt 组装签到日历、余额和连续天数。
+// checkinStatusAt 基于月度位图组装指定日期的签到日历、余额与跨月连续天数。
 func (s *Service) checkinStatusAt(ctx context.Context, userID int64, day time.Time, balance int) (checkinResponse, error) {
 	month := monthStart(day)
 	payload, err := s.monthBitmap(ctx, userID, month)
@@ -155,23 +133,28 @@ func (s *Service) checkinStatusAt(ctx context.Context, userID int64, day time.Ti
 		start--
 		mask >>= 1
 	}
-	// 当前月前缀连续签到时接续计算上一个月。
 	streak, err := s.checkinStreak(ctx, userID, month, mask, start)
 	if err != nil {
 		return checkinResponse{}, err
 	}
-	return checkinResponse{CheckedInToday: today == 1, Month: month.Format("2006-01"),
-		MonthDays: month.AddDate(0, 1, -1).Day(), StreakDays: streak, CheckedDates: dates, CoinBalance: balance}, nil
+	return checkinResponse{
+		CheckedInToday: today == 1,
+		Month:          month.Format("2006-01"),
+		MonthDays:      month.AddDate(0, 1, -1).Day(),
+		StreakDays:     streak,
+		CheckedDates:   dates,
+		CoinBalance:    balance,
+	}, nil
 }
 
-// dayMask 按 Redis 高位在前的约定提取从月初至指定日期的签到位。
+// dayMask 按 Redis 高位在前的位序提取从月初至指定日期的有效签到位掩码。
 func dayMask(payload []byte, day int) uint64 {
 	var month [4]byte
 	copy(month[:], payload)
 	return uint64(binary.BigEndian.Uint32(month[:]) >> uint(32-day))
 }
 
-// checkinStreak 仅在连续签到跨月时查询上个月。
+// checkinStreak 从最近有效签到日向前统计连续签到天数，仅在连续到月初时读取上月位图。
 func (s *Service) checkinStreak(ctx context.Context, userID int64, month time.Time, mask uint64, days int) (int, error) {
 	streak := 0
 	for {
@@ -191,16 +174,13 @@ func (s *Service) checkinStreak(ctx context.Context, userID int64, month time.Ti
 	}
 }
 
-// monthBitmap 读取月度签到记录，缺失时用数据库恢复，避免覆盖其他实例的新签到。
+// monthBitmap 读取用户指定月份的签到位图，缓存缺失时从 MySQL 恢复整月记录并原子回填。
 func (s *Service) monthBitmap(ctx context.Context, userID int64, month time.Time) ([]byte, error) {
-	key := bitmapKey(userID, month)
-	data, err := s.store.redis.Get(ctx, key).Bytes()
-	if !errors.Is(err, redis.Nil) {
+	data, found, err := s.checkinStore.GetMonthBitmap(ctx, userID, month)
+	if err != nil || found {
 		return data, err
 	}
-	// 仅冷启动查询 MySQL。
-	days, err := s.store.checkinDays(ctx,
-		userID, month.Format("2006-01-02"), month.AddDate(0, 1, 0).Format("2006-01-02"))
+	days, err := s.repo.FindCheckinDays(ctx, userID, month.Format("2006-01-02"), month.AddDate(0, 1, 0).Format("2006-01-02"))
 	if err != nil {
 		return nil, err
 	}
@@ -209,12 +189,5 @@ func (s *Service) monthBitmap(ctx context.Context, userID int64, month time.Time
 		offset := day - 1
 		payload[offset/8] |= 1 << uint(7-offset%8)
 	}
-	stored, err := s.store.redis.SetNX(ctx, key, payload, bitmapTTL).Result()
-	if err != nil {
-		return nil, err
-	}
-	if !stored {
-		return s.store.redis.Get(ctx, key).Bytes()
-	}
-	return payload, nil
+	return s.checkinStore.InitMonthBitmap(ctx, userID, month, payload)
 }

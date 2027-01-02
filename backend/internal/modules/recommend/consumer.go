@@ -3,15 +3,13 @@ package recommend
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 
 	"simple_bilibili/backend/internal/config"
 	"simple_bilibili/backend/internal/infra/mq"
 )
 
+// RunBehavior 启动用户行为事件批量拉取消费者，持续落库并累加 Redis 用户画像。
 func (s *Service) RunBehavior(ctx context.Context, cfg config.RocketMQ) error {
 	consumer, err := mq.NewPullConsumer(ctx, cfg, mq.UserBehaviorConsumerGroup,
 		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(s.metrics))
@@ -23,7 +21,9 @@ func (s *Service) RunBehavior(ctx context.Context, cfg config.RocketMQ) error {
 	}, s.consumeBehaviors)
 }
 
+// consumeBehaviors 校验一批用户行为消息、幂等写入行为流水表并刷新 Redis 兴趣画像。
 func (s *Service) consumeBehaviors(ctx context.Context, messages []mq.Message) error {
+	// 1. 解析并校验合法的用户行为消息，收集涉及的视频 ID。
 	batch := make([]mq.UserBehaviorEvent, 0, len(messages))
 	videoIDs := make(map[int64]struct{}, len(messages))
 	for _, message := range messages {
@@ -39,52 +39,34 @@ func (s *Service) consumeBehaviors(ctx context.Context, messages []mq.Message) e
 	if len(batch) == 0 {
 		return nil
 	}
+
+	// 2. 分别批量查询视频分区与标签特征，避免在事务内持锁执行外部 IO。
 	ids := make([]int64, 0, len(videoIDs))
 	for id := range videoIDs {
 		ids = append(ids, id)
 	}
-	// 分别查稿件和标签，数据库提交后才发送 Redis 命令。
-	videos, err := s.store.videos(ctx, ids, false)
+	videos, err := s.repo.VideosByIDs(ctx, ids, false)
 	if err != nil {
 		return err
 	}
-	tags, err := s.store.tagsByVideo(ctx, ids)
+	tags, err := s.repo.TagsByVideoIDs(ctx, ids)
 	if err != nil {
 		return err
 	}
+
+	// 3. 在短事务内幂等写入行为明细表，只保留本次实际新增的事件集合。
 	var added []mq.UserBehaviorEvent
-	err = s.store.inTransaction(ctx, func(ctx context.Context) error {
+	err = s.repo.InTransaction(ctx, func(ctx context.Context) error {
 		var err error
-		added, err = s.store.insertBehaviors(ctx, batch)
+		added, err = s.repo.InsertBehaviors(ctx, batch)
 		return err
 	})
 	if err != nil || len(added) == 0 {
 		return err
 	}
-	if _, err := s.store.redis.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		refreshTTL := make(map[string]struct{})
-		for _, event := range added {
-			if category := videos[event.VideoID].CategoryID; category != nil {
-				key := profileKey("cat", event.UserID)
-				pipe.ZIncrBy(ctx, key, float64(event.Weight), strconv.FormatInt(int64(*category), 10))
-				refreshTTL[key] = struct{}{}
-			}
-			if videoTags := tags[event.VideoID]; len(videoTags) > 0 {
-				key := profileKey("tag", event.UserID)
-				for _, tag := range videoTags {
-					pipe.ZIncrBy(ctx, key, float64(event.Weight), strconv.FormatInt(tag, 10))
-				}
-				refreshTTL[key] = struct{}{}
-			}
-			if event.BehaviorType == mq.BehaviorDislike {
-				setDislike(ctx, pipe, event.UserID, event.VideoID)
-			}
-		}
-		for key := range refreshTTL {
-			pipe.Expire(ctx, key, profileTTL)
-		}
-		return nil
-	}); err != nil {
+
+	// 4. 数据库提交后再批量累加 Redis 用户画像与屏蔽集合。
+	if err := s.profiles.ApplyBehaviorUpdates(ctx, added, videos, tags); err != nil {
 		s.logger.WarnContext(ctx, "推荐行为已保存，更新 Redis 画像失败", "count", len(added), "error", err)
 		return fmt.Errorf("累加推荐画像: %w", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"simple_bilibili/backend/internal/infra/mq"
 )
 
+// Run 启动观看历史批量落库消费者、播放缓冲定时刷盘与互动统计 Outbox 投递循环。
 func (s *Service) Run(ctx context.Context, cfg config.RocketMQ, recorder *metrics.Recorder) error {
 	history, err := mq.NewPullConsumer(ctx, cfg, mq.WatchHistorySyncConsumerGroup,
 		mq.WithPullConsumeFromWhere(mq.ConsumeFromFirstOffset), mq.WithPullMetrics(recorder))
@@ -63,9 +64,10 @@ func (s *Service) Run(ctx context.Context, cfg config.RocketMQ, recorder *metric
 	return group.Wait()
 }
 
+// flushOutbox 分批扫描 interaction_stat_outbox 并投递至 RocketMQ，确认后再删除待发记录。
 func (s *Service) flushOutbox(ctx context.Context) error {
 	for {
-		events, err := s.store.pendingDeltas(ctx)
+		events, err := s.repo.FindPendingStatOutbox(ctx)
 		if err != nil {
 			return err
 		}
@@ -73,7 +75,7 @@ func (s *Service) flushOutbox(ctx context.Context) error {
 			if err := s.publishDelta(ctx, event); err != nil {
 				return err
 			}
-			if err := s.store.removeDelta(ctx, event.EventID); err != nil {
+			if err := s.repo.DeleteStatOutbox(ctx, event.EventID); err != nil {
 				return err
 			}
 		}

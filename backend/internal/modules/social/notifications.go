@@ -2,45 +2,19 @@ package social
 
 import (
 	"context"
-	"fmt"
-	"strconv"
-	"time"
-
-	"github.com/redis/go-redis/v9"
 
 	"simple_bilibili/backend/internal/infra/mq"
 )
 
-const unreadTTL = 300 * time.Second
-
-func unreadKey(userID int64) string {
-	return fmt.Sprintf("social:unread:{%d}", userID)
-}
-
+// Unread 查询指定用户四类站内通知的未读数汇总，未命中缓存时回源 MySQL 并回填 Hash。
 func (s *Service) Unread(ctx context.Context, userID int64) (unreadCount, error) {
-	key := unreadKey(userID)
-	cache := s.store.redis
-	values, err := cache.HMGet(ctx, key, "1", "2", "3", "4").Result()
+	counts, complete, err := s.unread.GetUnread(ctx, userID)
 	if err != nil {
 		return unreadCount{}, err
 	}
-	var counts [4]int64
-	complete := true
-	for i, value := range values {
-		field, ok := value.(string)
-		if !ok {
-			complete = false
-			break
-		}
-		n, err := strconv.ParseInt(field, 10, 64)
-		if err != nil {
-			return unreadCount{}, err
-		}
-		counts[i] = n
-	}
 	if !complete {
 		counts = [4]int64{}
-		rows, err := s.store.unread(ctx, userID)
+		rows, err := s.repo.CountUnreadByType(ctx, userID)
 		if err != nil {
 			return unreadCount{}, err
 		}
@@ -49,63 +23,53 @@ func (s *Service) Unread(ctx context.Context, userID int64) (unreadCount, error)
 				counts[row.Kind-1] = row.Count
 			}
 		}
-		if _, err := cache.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-			pipe.HSet(ctx, key, "1", counts[0], "2", counts[1], "3", counts[2], "4", counts[3])
-			pipe.Expire(ctx, key, unreadTTL)
-			return nil
-		}); err != nil {
+		if err := s.unread.SetUnread(ctx, userID, counts); err != nil {
 			return unreadCount{}, err
 		}
 	}
-	return unreadCount{counts[0] + counts[1] + counts[2] + counts[3], counts[0], counts[1], counts[2], counts[3]}, nil
+	return unreadCount{
+		Total:  counts[0] + counts[1] + counts[2] + counts[3],
+		Reply:  counts[0],
+		Like:   counts[1],
+		Follow: counts[2],
+		System: counts[3],
+	}, nil
 }
 
+// SaveNotification 幂等落库单条站内通知，仅首次插入且未读缓存存在时递增未读计数。
 func (s *Service) SaveNotification(ctx context.Context, event mq.NotificationEvent) error {
 	if event.ReceiverID == event.SenderID {
 		return nil
 	}
-	inserted, err := s.store.insertNotification(ctx, event)
+	inserted, err := s.repo.InsertNotification(ctx, event)
 	if err != nil || !inserted {
 		return err
 	}
-	// 缓存尚未建立时由查询回填，以数据库统计为准。
-	cache := s.store.redis
-	key := unreadKey(event.ReceiverID)
-	exists, err := cache.Exists(ctx, key).Result()
-	if err != nil || exists == 0 {
-		return err
-	}
-	_, err = cache.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.HIncrBy(ctx, key, strconv.Itoa(int(event.NotifyType)), 1)
-		pipe.Expire(ctx, key, unreadTTL)
-		return nil
-	})
-	return err
+	return s.unread.IncrUnreadIfExists(ctx, event.ReceiverID, event.NotifyType)
 }
 
-type readInput struct {
-	ID   *int64 `json:"id,string"`
-	Kind *uint8 `json:"notify_type"`
-	All  *bool  `json:"all"`
-}
-
+// ReadNotifications 标记单条、按分类或全部站内通知为已读，失效未读缓存并返回最新未读统计。
 func (s *Service) ReadNotifications(ctx context.Context, receiver int64, input readInput) (unreadCount, error) {
-	if err := s.store.markNotificationsRead(ctx, receiver, input.ID, input.Kind); err != nil {
+	if err := s.repo.MarkNotificationsRead(ctx, receiver, input.ID, input.Kind); err != nil {
 		return unreadCount{}, err
 	}
-	if err := s.store.redis.Del(ctx, unreadKey(receiver)).Err(); err != nil {
+	if err := s.unread.DeleteUnread(ctx, receiver); err != nil {
 		return unreadCount{}, err
 	}
 	return s.Unread(ctx, receiver)
 }
 
+// NotificationList 游标分页查询站内通知列表并批量拼装触发者与关联视频卡片。
 func (s *Service) NotificationList(ctx context.Context, receiver int64, kind uint8, p cursorPage) (pageResult[NotificationItem], error) {
-	rows, total, err := s.store.notifications(ctx, receiver, kind, p)
+	// 1. 按可选分类与游标查询本页通知及总数。
+	rows, total, err := s.repo.FindNotifications(ctx, receiver, kind, p)
 	if err != nil {
 		return pageResult[NotificationItem]{}, err
 	}
 	more := p.more(len(rows))
 	rows = rows[:min(p.Size, len(rows))]
+
+	// 2. 收集触发者、视频与评论 ID 并分步批量查询关联摘要。
 	senders := make([]int64, 0, len(rows))
 	videos := make([]int64, 0, len(rows))
 	comments := make([]int64, 0, len(rows))
@@ -137,10 +101,19 @@ func (s *Service) NotificationList(ctx context.Context, receiver int64, kind uin
 	if err != nil {
 		return pageResult[NotificationItem]{}, err
 	}
+
+	// 3. 在内存中拼装通知展示列表与下一页游标。
 	result := pageResult[NotificationItem]{Items: make([]NotificationItem, 0, len(rows)), Total: &total, PageSize: p.Size, HasMore: more}
 	for _, row := range rows {
-		item := NotificationItem{ID: row.ID, Type: row.Kind, TargetType: row.TargetKind, TargetID: row.TargetID,
-			Content: row.Content, Read: row.Read, CreatedAt: row.CreatedAt}
+		item := NotificationItem{
+			ID:         row.ID,
+			Type:       row.Kind,
+			TargetType: row.TargetKind,
+			TargetID:   row.TargetID,
+			Content:    row.Content,
+			Read:       row.Read,
+			CreatedAt:  row.CreatedAt,
+		}
 		if sender, ok := people[row.SenderID]; ok {
 			item.Sender = &sender
 		}
@@ -150,7 +123,7 @@ func (s *Service) NotificationList(ctx context.Context, receiver int64, kind uin
 				id = byComment[id]
 			}
 			if card, ok := cards[id]; ok {
-				item.Video = &notificationVideo{card.BVID, card.Title, card.CoverURL}
+				item.Video = &notificationVideo{BVID: card.BVID, Title: card.Title, CoverURL: card.CoverURL}
 			}
 		}
 		result.Items = append(result.Items, item)

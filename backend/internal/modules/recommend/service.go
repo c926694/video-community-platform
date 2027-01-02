@@ -3,8 +3,6 @@ package recommend
 import (
 	"context"
 	"log/slog"
-	"strconv"
-	"time"
 
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/singleflight"
@@ -14,52 +12,54 @@ import (
 	"simple_bilibili/backend/internal/modules/video"
 )
 
-const profileTTL = 30 * 24 * time.Hour
-const dislikeTTL = 7 * 24 * time.Hour
-
+// Service 提供首页推荐流、相关推荐、热度排行榜、轮播图与负反馈处理能力。
 type Service struct {
-	videos       *video.Service
-	store        *Store
-	behavior     *mq.BehaviorPublisher
-	logger       *slog.Logger
-	metrics      *metrics.Recorder
-	rankingLoads singleflight.Group
+	videos       *video.Service        // 视频领域服务（查询摘要、分区与热榜）
+	repo         Repository            // 推荐模块 MySQL 仓储
+	profiles     ProfileStore          // 用户兴趣画像与屏蔽集合 Redis 存储
+	cache        *redis.Client         // Redis 通用缓存客户端（排行榜响应缓存）
+	behavior     *mq.BehaviorPublisher // 用户行为异步上报器
+	logger       *slog.Logger          // 结构化日志器
+	metrics      *metrics.Recorder     // 监控指标记录器
+	rankingLoads singleflight.Group    // 同分区排行榜回源合并控制组
 }
 
-func NewService(videos *video.Service, store *Store, behavior *mq.BehaviorPublisher, logger *slog.Logger, recorder *metrics.Recorder) *Service {
-	return &Service{videos: videos, store: store, behavior: behavior, logger: logger, metrics: recorder}
+// NewService 创建推荐模块业务服务实例。
+func NewService(videos *video.Service, repo Repository, profiles ProfileStore, cache *redis.Client, behavior *mq.BehaviorPublisher, logger *slog.Logger, recorder *metrics.Recorder) *Service {
+	return &Service{
+		videos:   videos,
+		repo:     repo,
+		profiles: profiles,
+		cache:    cache,
+		behavior: behavior,
+		logger:   logger,
+		metrics:  recorder,
+	}
 }
 
+// Banners 查询当前生效的首页轮播图配置列表。
 func (s *Service) Banners(ctx context.Context) ([]Banner, error) {
-	return s.store.banners(ctx)
+	rows, err := s.repo.ListActiveBanners(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return toBanners(rows), nil
 }
 
+// Dislike 记录用户对指定视频的不感兴趣反馈，立即生效屏蔽并异步上报负反馈行为。
 func (s *Service) Dislike(ctx context.Context, userID int64, bvid string) error {
-	video, err := s.videos.PublishedVideo(ctx, bvid)
+	// 1. 校验目标视频已发布并获取内部视频 ID。
+	item, err := s.videos.PublishedVideo(ctx, bvid)
 	if err != nil {
 		return err
 	}
-	// 接口返回前写入屏蔽集合，下一次请求即可过滤。
-	if _, err := s.store.redis.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		setDislike(ctx, pipe, userID, video.ID)
-		return nil
-	}); err != nil {
+
+	// 2. 接口返回前写入屏蔽集合，确保下一次刷新立即过滤该视频。
+	if err := s.profiles.AddDislike(ctx, userID, item.ID); err != nil {
 		return err
 	}
-	s.behavior.Report(ctx, userID, video.ID, mq.BehaviorDislike)
+
+	// 3. 异步上报负反馈行为以同步更新画像权重。
+	s.behavior.Report(ctx, userID, item.ID, mq.BehaviorDislike)
 	return nil
-}
-
-func profileKey(kind string, userID int64) string {
-	return "recommend:profile:" + kind + ":{" + strconv.FormatInt(userID, 10) + "}"
-}
-
-func dislikeKey(userID int64) string {
-	return "recommend:dislike:{" + strconv.FormatInt(userID, 10) + "}"
-}
-
-func setDislike(ctx context.Context, pipe redis.Pipeliner, userID, videoID int64) {
-	key := dislikeKey(userID)
-	pipe.SAdd(ctx, key, videoID)
-	pipe.Expire(ctx, key, dislikeTTL)
 }

@@ -9,7 +9,9 @@ import (
 	httptransport "simple_bilibili/backend/internal/transport/http"
 )
 
+// Follow 建立或取消关注关系，同事务维护双方关注/粉丝计数并写入新增粉丝通知 Outbox。
 func (s *Service) Follow(ctx context.Context, viewer, target int64, wanted bool) (followResult, error) {
+	// 1. 校验不可关注自己以及目标账号存在且正常。
 	if viewer == target && wanted {
 		return followResult{}, httptransport.ErrCannotFollowSelf
 	}
@@ -20,29 +22,36 @@ func (s *Service) Follow(ctx context.Context, viewer, target int64, wanted bool)
 	if other.Status != 1 {
 		return followResult{}, httptransport.ErrUserNotFound
 	}
-	err = s.store.inTransaction(ctx, func(ctx context.Context) error {
-		// 只有数据库确认关注关系发生变更时，计数和通知才随之写入。
+
+	// 2. 在事务内幂等变更关注关系，仅实际变化时增减计数并登记通知事件。
+	err = s.repo.InTransaction(ctx, func(txCtx context.Context) error {
 		id := s.ids.Next()
 		var delta int
 		var err error
 		if wanted {
-			delta, err = s.store.insertFollow(ctx, id, viewer, target, time.Now().UTC().Truncate(time.Second))
+			delta, err = s.repo.InsertFollow(txCtx, id, viewer, target, time.Now().UTC().Truncate(time.Second))
 		} else {
-			delta, err = s.store.deleteFollow(ctx, viewer, target)
+			delta, err = s.repo.DeleteFollow(txCtx, viewer, target)
 			delta = -delta
 		}
 		if err != nil {
 			return err
 		}
 		if delta != 0 {
-			if err := s.users.ChangeFollowCounts(ctx, viewer, target, delta); err != nil {
+			if err := s.users.ChangeFollowCounts(txCtx, viewer, target, delta); err != nil {
 				return err
 			}
 		}
 		if delta == 1 {
-			event := mq.NotificationEvent{ID: s.ids.Next(), ReceiverID: target, SenderID: viewer, NotifyType: 3,
-				Content: "关注了你", CreatedAt: time.Now().UTC()}
-			if err := s.outbox.Enqueue(ctx, event.ID, mq.NotificationTopic, event); err != nil {
+			event := mq.NotificationEvent{
+				ID:         s.ids.Next(),
+				ReceiverID: target,
+				SenderID:   viewer,
+				NotifyType: 3,
+				Content:    "关注了你",
+				CreatedAt:  time.Now().UTC(),
+			}
+			if err := s.outbox.Enqueue(txCtx, event.ID, mq.NotificationTopic, event); err != nil {
 				return err
 			}
 		}
@@ -52,7 +61,8 @@ func (s *Service) Follow(ctx context.Context, viewer, target int64, wanted bool)
 		return followResult{}, err
 	}
 	s.notify()
-	// 提交后读取双方计数，重复操作也返回当前值。
+
+	// 3. 提交后回读最新双方计数与互关状态返回（重复操作亦返回一致结果）。
 	accounts, err := s.users.SocialAccounts(ctx, []int64{viewer, target})
 	if err != nil {
 		return followResult{}, err
@@ -62,9 +72,15 @@ func (s *Service) Follow(ctx context.Context, viewer, target int64, wanted bool)
 		return followResult{}, err
 	}
 	state := states[target]
-	return followResult{state.Following, state.Mutual, accounts[target].Followers, accounts[viewer].Following}, nil
+	return followResult{
+		Following:      state.Following,
+		Mutual:         state.Mutual,
+		Followers:      accounts[target].Followers,
+		FollowingCount: accounts[viewer].Following,
+	}, nil
 }
 
+// FollowStatus 查询查看者与目标用户之间的关注与互关状态。
 func (s *Service) FollowStatus(ctx context.Context, viewer, target int64) (FollowState, error) {
 	if _, err := s.users.SocialAccount(ctx, target); err != nil {
 		return FollowState{}, err
@@ -73,11 +89,12 @@ func (s *Service) FollowStatus(ctx context.Context, viewer, target int64) (Follo
 	return states[target], err
 }
 
+// FollowList 游标分页查询指定用户的关注列表或粉丝列表，并附带当前查看者的关注状态。
 func (s *Service) FollowList(ctx context.Context, viewer, target int64, followers bool, p cursorPage) (pageResult[followItem], error) {
 	if _, err := s.users.SocialAccount(ctx, target); err != nil {
 		return pageResult[followItem]{}, err
 	}
-	rows, total, err := s.store.listFollows(ctx, target, followers, p)
+	rows, total, err := s.repo.ListFollows(ctx, target, followers, p)
 	if err != nil {
 		return pageResult[followItem]{}, err
 	}
@@ -111,12 +128,13 @@ func (s *Service) FollowList(ctx context.Context, viewer, target int64, follower
 	return result, nil
 }
 
+// followStates 批量计算查看者与一组目标用户之间的单向关注与互关状态。
 func (s *Service) followStates(ctx context.Context, viewer int64, ids []int64) (map[int64]FollowState, error) {
 	result := make(map[int64]FollowState, len(ids))
 	if viewer == 0 || len(ids) == 0 {
 		return result, nil
 	}
-	rows, err := s.store.followRelations(ctx, viewer, ids)
+	rows, err := s.repo.FindFollowRelations(ctx, viewer, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +152,7 @@ func (s *Service) followStates(ctx context.Context, viewer int64, ids []int64) (
 	return result, nil
 }
 
+// activeAccounts 批量查询社交账号信息并过滤掉已封禁账号。
 func (s *Service) activeAccounts(ctx context.Context, ids []int64) (map[int64]user.SocialAccount, error) {
 	accounts, err := s.users.SocialAccounts(ctx, ids)
 	if err != nil {

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -14,12 +13,35 @@ import (
 	"simple_bilibili/backend/internal/infra/mq"
 )
 
-type hotHistory struct {
-	mq.WatchHistoryEvent
-	Micros int64 `json:"watched_at_us"`
+// HistoryStore 定义用户观看热进度 Hash 与微秒级删除截止标记的专属 Redis 存储接口。
+type HistoryStore interface {
+	// SaveHotProgress 校验删除截止时间并以更新的观看进度覆盖写入热缓存，返回是否接受写入。
+	SaveHotProgress(ctx context.Context, row mq.WatchHistoryEvent) (bool, error)
+	// Cutoffs 读取指定用户的全部视频或单视频删除截止微秒时间戳映射。
+	Cutoffs(ctx context.Context, userID int64) (map[string]int64, error)
+	// HotRows 读取用户热缓存中的全部或单视频观看进度记录。
+	HotRows(ctx context.Context, userID, videoID int64) ([]mq.WatchHistoryEvent, error)
+	// MarkHistoryCutoff 原子推进删除截止时间并清理热缓存中早于截止时间的旧进度。
+	MarkHistoryCutoff(ctx context.Context, userID, videoID int64, cutoff time.Time) error
 }
 
-var storeProgress = redis.NewScript(`
+type redisHistoryStore struct {
+	redis *redis.Client // 底层 Redis 客户端
+}
+
+var _ HistoryStore = (*redisHistoryStore)(nil)
+
+// NewHistoryStore 创建基于 Redis Hash 与 Lua 的观看历史热缓存存储实现。
+func NewHistoryStore(client *redis.Client) HistoryStore {
+	return &redisHistoryStore{redis: client}
+}
+
+type hotHistory struct {
+	mq.WatchHistoryEvent
+	Micros int64 `json:"watched_at_us"` // 精确到微秒的观看时间戳，供 Lua 脚本比较新旧
+}
+
+var storeProgressScript = redis.NewScript(`
 local clock=tonumber(ARGV[2])
 local all=tonumber(redis.call('HGET',KEYS[2],'all') or 0)
 local one=tonumber(redis.call('HGET',KEYS[2],ARGV[1]) or 0)
@@ -36,7 +58,7 @@ redis.call('EXPIRE',KEYS[1],86400)
 return 1
 `)
 
-var deleteProgress = redis.NewScript(`
+var deleteProgressScript = redis.NewScript(`
 local field=ARGV[1]
 local cutoff=tonumber(ARGV[2])
 local previous=tonumber(redis.call('HGET',KEYS[2],field) or 0)
@@ -53,22 +75,25 @@ end
 return 0
 `)
 
-func historyKeys(userID int64) (string, string) {
+// historyKeys 构造同一 Hash Tag 下用户观看热进度与删除截止标记的 Redis 键名。
+func historyKeys(userID int64) (hotKey, deletedKey string) {
 	prefix := fmt.Sprintf("watch:{%d}", userID)
 	return prefix + ":hot", prefix + ":deleted"
 }
 
-func (s *Store) saveHotProgress(ctx context.Context, row mq.WatchHistoryEvent) (bool, error) {
+// SaveHotProgress 校验删除截止时间并以更新的观看进度覆盖写入热缓存，返回是否接受写入。
+func (s *redisHistoryStore) SaveHotProgress(ctx context.Context, row mq.WatchHistoryEvent) (bool, error) {
 	hot, deletes := historyKeys(row.UserID)
-	payload, err := json.Marshal(hotHistory{row, row.WatchedAt.UnixMicro()})
+	payload, err := json.Marshal(hotHistory{WatchHistoryEvent: row, Micros: row.WatchedAt.UnixMicro()})
 	if err != nil {
 		return false, err
 	}
-	result, err := storeProgress.Run(ctx, s.redis, []string{hot, deletes}, row.VideoID, row.WatchedAt.UnixMicro(), string(payload), row.ID).Int()
+	result, err := storeProgressScript.Run(ctx, s.redis, []string{hot, deletes}, row.VideoID, row.WatchedAt.UnixMicro(), string(payload), row.ID).Int()
 	return result == 1, err
 }
 
-func (s *Store) cutoffs(ctx context.Context, userID int64) (map[string]int64, error) {
+// Cutoffs 读取指定用户的全部视频或单视频删除截止微秒时间戳映射。
+func (s *redisHistoryStore) Cutoffs(ctx context.Context, userID int64) (map[string]int64, error) {
 	_, key := historyKeys(userID)
 	values, err := s.redis.HGetAll(ctx, key).Result()
 	if err != nil {
@@ -85,19 +110,8 @@ func (s *Store) cutoffs(ctx context.Context, userID int64) (map[string]int64, er
 	return result, nil
 }
 
-func (s *Store) historyRows(ctx context.Context, userID, videoID int64) ([]mq.WatchHistoryEvent, error) {
-	query := "SELECT id, user_id, video_id, part_id, progress_sec, watched_at FROM watch_history WHERE user_id = ?"
-	args := []any{userID}
-	if videoID != 0 {
-		query += " AND video_id = ?"
-		args = append(args, videoID)
-	}
-	var rows []mq.WatchHistoryEvent
-	err := s.db.SelectContext(ctx, &rows, query, args...)
-	return rows, err
-}
-
-func (s *Store) hotRows(ctx context.Context, userID, videoID int64) ([]mq.WatchHistoryEvent, error) {
+// HotRows 读取用户热缓存中的全部或单视频观看进度记录。
+func (s *redisHistoryStore) HotRows(ctx context.Context, userID, videoID int64) ([]mq.WatchHistoryEvent, error) {
 	key, _ := historyKeys(userID)
 	var entries []string
 	if videoID == 0 {
@@ -126,47 +140,12 @@ func (s *Store) hotRows(ctx context.Context, userID, videoID int64) ([]mq.WatchH
 	return rows, nil
 }
 
-func (s *Store) markHistoryCutoff(ctx context.Context, userID, videoID int64, cutoff time.Time) error {
+// MarkHistoryCutoff 原子推进删除截止时间并清理热缓存中早于截止时间的旧进度。
+func (s *redisHistoryStore) MarkHistoryCutoff(ctx context.Context, userID, videoID int64, cutoff time.Time) error {
 	field := "all"
 	if videoID != 0 {
 		field = strconv.FormatInt(videoID, 10)
 	}
 	hot, deletes := historyKeys(userID)
-	return deleteProgress.Run(ctx, s.redis, []string{hot, deletes}, field, cutoff.UnixMicro()).Err()
-}
-
-func (s *Store) removeHistory(ctx context.Context, userID, videoID int64, cutoff time.Time) error {
-	query := "DELETE FROM watch_history WHERE user_id = ? AND watched_at <= ?"
-	args := []any{userID, cutoff}
-	if videoID != 0 {
-		query += " AND video_id = ?"
-		args = append(args, videoID)
-	}
-	_, err := s.db.ExecContext(ctx, query, args...)
-	return err
-}
-
-func (s *Store) upsertHistory(ctx context.Context, rows []mq.WatchHistoryEvent) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	var query strings.Builder
-	query.WriteString("INSERT INTO watch_history (id,user_id,video_id,part_id,progress_sec,watched_at) VALUES ")
-	args := make([]any, 0, len(rows)*6)
-	for i, row := range rows {
-		if i != 0 {
-			query.WriteByte(',')
-		}
-		query.WriteString("(?,?,?,?,?,?)")
-		args = append(args, row.ID, row.UserID, row.VideoID, row.PartID, row.Progress, row.WatchedAt)
-	}
-	// watched_at 与 ID 最后更新，前面的字段都按原记录判断新旧。
-	const newer = "(incoming.watched_at > watch_history.watched_at OR (incoming.watched_at = watch_history.watched_at AND incoming.id > watch_history.id))"
-	query.WriteString(" AS incoming ON DUPLICATE KEY UPDATE ")
-	for _, field := range []string{"part_id", "progress_sec", "id"} {
-		query.WriteString(field + " = IF(" + newer + ", incoming." + field + ", watch_history." + field + "), ")
-	}
-	query.WriteString("watched_at = GREATEST(watch_history.watched_at, incoming.watched_at)")
-	_, err := s.db.ExecContext(ctx, query.String(), args...)
-	return err
+	return deleteProgressScript.Run(ctx, s.redis, []string{hot, deletes}, field, cutoff.UnixMicro()).Err()
 }
